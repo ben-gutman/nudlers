@@ -5,6 +5,9 @@ import handler from '../pages/api/scrapers/sync-all-stream';
 import { createSseResponse } from './helpers/sse';
 
 vi.mock('../pages/api/db', () => ({ getDB: vi.fn() }));
+vi.mock('../pages/api/utils/encryption', () => ({
+    decrypt: (value: string) => value
+}));
 vi.mock('../utils/logger.js', () => ({
     default: { info: vi.fn(), error: vi.fn(), warn: vi.fn(), debug: vi.fn() }
 }));
@@ -15,7 +18,10 @@ vi.mock('../pages/api/utils/scraperUtils', async (importOriginal) => ({
     processScrapedAccounts: vi.fn()
 }));
 
-const account = (id: number, vendor = 'max') => ({ id, vendor, nickname: `Example ${id}` });
+const account = (id: number, vendor = 'max') => ({
+    id, vendor, nickname: `Example ${id}`, password: 'test-password',
+    ...(vendor === 'max' ? { username: 'test-user' } : { id_number: '000000001', card6_digits: '123456' })
+});
 
 describe('sync-all end message', () => {
     let accounts: ReturnType<typeof account>[];
