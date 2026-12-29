@@ -1,3 +1,4 @@
+import { useLayoutParts } from '../../layouts/registry';
 import React from 'react';
 import { logger } from '../../../utils/client-logger';
 import { useTheme, type Theme } from '@mui/material/styles';
@@ -10,6 +11,7 @@ import { formatNumber } from '../utils/format';
 import { dateUtils } from '../utils/dateUtils';
 import { useCategories } from '../utils/useCategories';
 import { useCardVendors } from '../utils/useCardVendors';
+import { isCardBillPayment } from '../../../utils/cardBillPayments.js';
 import StarIcon from '@mui/icons-material/Star';
 import StarBorderIcon from '@mui/icons-material/StarBorder';
 import NotesIcon from '@mui/icons-material/Notes';
@@ -23,6 +25,7 @@ import { useTranslation } from 'react-i18next';
 import { useLocale } from '../../../context/LocaleContext';
 import { useSnackbar } from '../../hooks/useSnackbar';
 import SnackbarFeedback from '../../SnackbarFeedback';
+import { money, amountColumn } from '../../summary/format';
 
 const getCurrencySymbol = (currency?: string) => {
   if (!currency) return '₪';
@@ -68,6 +71,27 @@ export interface TransactionsTableProps {
   isBankView?: boolean;
 }
 
+const isShekel = (currency?: string) => !currency || ['ILS', '₪', 'NIS'].includes(currency);
+
+/** A payment of another card company's bill that counts less, or more, than was charged. */
+const isAdjustedBillPayment = (transaction: Transaction) =>
+  isCardBillPayment(transaction.vendor, transaction.name) && isShekel(transaction.original_currency) &&
+  transaction.original_amount != null &&
+  Math.abs(Math.abs(transaction.price) - Math.abs(transaction.original_amount)) >= 0.005;
+
+/** The amount as sent, under the counted one, where the two differ in a way worth showing. */
+const SentAmount = ({ transaction }: { transaction: Transaction }) => {
+  const foreign = !isShekel(transaction.original_currency);
+  if (!transaction.original_amount || !(foreign || isAdjustedBillPayment(transaction))) return null;
+  return (
+    <Typography variant="caption" sx={{ display: 'block', color: 'text.secondary', fontSize: 'max(var(--n-font-min, 0px), 0.7rem)' }}>
+      ({getCurrencySymbol(transaction.original_currency)}{formatNumber(Math.abs(transaction.original_amount))})
+    </Typography>
+  );
+};
+
+const isValidPrice = (raw: string) => raw.trim() !== '' && Number.isFinite(Number(raw)) && Number(raw) >= 0;
+
 const TransactionsTable: React.FC<TransactionsTableProps> = ({
   transactions,
   isLoading,
@@ -84,6 +108,7 @@ const TransactionsTable: React.FC<TransactionsTableProps> = ({
   isBankView = false
 }) => {
   const theme = useTheme();
+  const { TransactionRow: PhoneRow } = useLayoutParts();
   const { t } = useTranslation(['tx', 'common']);
   const { locale } = useLocale();
   const dateLocale = locale === 'he' ? 'he-IL' : 'en-US';
@@ -131,52 +156,52 @@ const TransactionsTable: React.FC<TransactionsTableProps> = ({
   }, []);
 
   const saveClick = React.useCallback(async () => {
-    if (editingTransaction && editPrice) {
-      const newPrice = parseFloat(editPrice);
-      if (!isNaN(newPrice)) {
-        const sign = isBankView ? (editingTransaction.price >= 0 ? 1 : -1) : (editingTransaction.price < 0 ? -1 : 1);
-        const priceWithSign = sign * newPrice;
-        const categoryChanged = editCategory !== editingTransaction.category;
-        const priceChanged = priceWithSign !== editingTransaction.price;
+    // an empty or negative price keeps the row in edit mode, with the field marked
+    if (editingTransaction && isValidPrice(editPrice)) {
+      const newPrice = Number(editPrice);
+      // A price of 0 has no sign: the sent amount has it, so that restoring a charge is no refund.
+      const sign = Math.sign(Number(editingTransaction.price) || Number(editingTransaction.original_amount) || -1);
+      const priceWithSign = sign * newPrice;
+      const categoryChanged = editCategory !== editingTransaction.category;
+      const priceChanged = priceWithSign !== editingTransaction.price;
 
-        try {
-          if (categoryChanged) {
-            if (applyToAll) {
-              const response = await fetch('/api/categories/update-by-description', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  description: editingTransaction.name,
-                  newCategory: editCategory,
-                  createRule: true
-                }),
-              });
+      try {
+        if (categoryChanged) {
+          if (applyToAll) {
+            const response = await fetch('/api/categories/update-by-description', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                description: editingTransaction.name,
+                newCategory: editCategory,
+                createRule: true
+              }),
+            });
 
-              if (response.ok) {
-                const result = await response.json();
-                showSnackbar(
-                  result.transactionsUpdated > 1
-                    ? t('tx:snackbar.updatedManyAndRule', { count: result.transactionsUpdated })
-                    : t('tx:snackbar.categoryUpdatedAndRule'),
-                  'success'
-                );
-                onUpdate?.(editingTransaction, { category: editCategory, price: priceWithSign });
-                window.dispatchEvent(new CustomEvent('dataRefresh'));
-              }
-            } else {
+            if (response.ok) {
+              const result = await response.json();
+              showSnackbar(
+                result.transactionsUpdated > 1
+                  ? t('tx:snackbar.updatedManyAndRule', { count: result.transactionsUpdated })
+                  : t('tx:snackbar.categoryUpdatedAndRule'),
+                'success'
+              );
               onUpdate?.(editingTransaction, { category: editCategory, price: priceWithSign });
+              window.dispatchEvent(new CustomEvent('dataRefresh'));
             }
-          } else if (priceChanged) {
-            onUpdate?.(editingTransaction, { price: priceWithSign });
+          } else {
+            onUpdate?.(editingTransaction, { category: editCategory, price: priceWithSign });
           }
-        } catch (error) {
-          logger.error('Error updating transaction', error as Error);
-          showSnackbar(t('tx:snackbar.updateError'), 'error');
+        } else if (priceChanged) {
+          onUpdate?.(editingTransaction, { price: priceWithSign });
         }
-        setEditingTransaction(null);
+      } catch (error) {
+        logger.error('Error updating transaction', error as Error);
+        showSnackbar(t('tx:snackbar.updateError'), 'error');
       }
+      setEditingTransaction(null);
     }
-  }, [editingTransaction, editPrice, editCategory, applyToAll, onUpdate, isBankView, showSnackbar, t]);
+  }, [editingTransaction, editPrice, editCategory, applyToAll, onUpdate, showSnackbar, t]);
 
   // Stable refs so row handlers keep a constant identity and React.memo on rows stays effective
   const saveClickRef = React.useRef(saveClick);
@@ -259,7 +284,7 @@ const TransactionsTable: React.FC<TransactionsTableProps> = ({
   };
 
   const content = (
-    <Box sx={{ width: '100%' }}>
+    <Box sx={{ width: '100%' }} style={PhoneRow && isMobile ? amountColumn(transactions.map((tx) => money(tx.price, dateLocale, true, 2))) : undefined}>
       {isMobile ? (
         <MobileSortableTable
           sortOptions={mobileSortOptions}
@@ -269,29 +294,40 @@ const TransactionsTable: React.FC<TransactionsTableProps> = ({
           sortDirection={sortOrder || 'desc'}
           onSort={handleMobileSort}
           rowKey={(t) => `${t.identifier}-${t.vendor}`}
-          renderCard={(t) => (
-            <TransactionMobileCardContent
-              transaction={t}
-              theme={theme}
-              onEdit={() => handleEditClick(t)}
-              onDelete={onDelete ? () => setConfirmDeleteTransaction(t) : undefined}
-              onToggleFavorite={() => handleToggleFavorite(t)}
-              onNotesUpdate={(notes) => handleNotesUpdate(t, notes)}
-              getCardVendor={getCardVendor}
-              getCardNickname={getCardNickname}
-              showDate={!groupByDate}
-              isEditing={editingTransaction?.identifier === t.identifier && editingTransaction?.vendor === t.vendor}
-              editCategory={editCategory}
-              setEditCategory={setEditCategory}
-              availableCategories={availableCategories}
-              applyToAll={applyToAll}
-              setApplyToAll={setApplyToAll}
-              editPrice={editPrice}
-              setEditPrice={setEditPrice}
-              onSave={handleSaveClick}
-              onCancel={handleCancelClick}
-            />
-          )}
+          renderCard={(t) => {
+            const details = (
+              <TransactionMobileCardContent
+                transaction={t}
+                theme={theme}
+                onEdit={() => handleEditClick(t)}
+                onDelete={onDelete ? () => setConfirmDeleteTransaction(t) : undefined}
+                onToggleFavorite={() => handleToggleFavorite(t)}
+                onNotesUpdate={(notes) => handleNotesUpdate(t, notes)}
+                getCardVendor={getCardVendor}
+                getCardNickname={getCardNickname}
+                showDate={!groupByDate}
+                isEditing={editingTransaction?.identifier === t.identifier && editingTransaction?.vendor === t.vendor}
+                editCategory={editCategory}
+                setEditCategory={setEditCategory}
+                availableCategories={availableCategories}
+                applyToAll={applyToAll}
+                setApplyToAll={setApplyToAll}
+                editPrice={editPrice}
+                setEditPrice={setEditPrice}
+                onSave={handleSaveClick}
+                onCancel={handleCancelClick}
+              />
+            );
+            return PhoneRow ? (
+              <PhoneRow
+                date={t.date} name={t.name} amount={t.price}
+                sent={isAdjustedBillPayment(t) ? <SentAmount transaction={t} /> : undefined}
+                open={editingTransaction?.identifier === t.identifier && editingTransaction?.vendor === t.vendor}
+              >
+                {details}
+              </PhoneRow>
+            ) : details;
+          }}
         />
       ) : (
         <Table size={disableWrapper ? "small" : "medium"} stickyHeader>
@@ -309,7 +345,7 @@ const TransactionsTable: React.FC<TransactionsTableProps> = ({
           <TableBody>
             {groupByDate ? sortedDates.map(date => (
               <React.Fragment key={date}>
-                <TableRow sx={{ background: theme.palette.mode === 'dark' ? 'rgba(30, 41, 59, 1)' : '#f8fafc', position: 'sticky', top: 53, zIndex: 9 }}>
+                <TableRow sx={{ background: 'var(--n-fill-53)', position: 'sticky', top: 53, zIndex: 9 }}>
                   <TableCell colSpan={7} sx={{ fontWeight: 700, p: 1 }}>{formatDateHeader(date)}</TableCell>
                 </TableRow>
                 {groupedTransactions[date].map((t) => {
@@ -460,7 +496,7 @@ const TransactionRow = React.memo(({
   groupByDate
 }: TransactionRowProps) => {
   const { t } = useTranslation(['tx', 'common']);
-  const cellStyle = { ...getTableBodyCellStyle(theme), fontSize: isWidget ? '0.75rem' : '0.875rem', p: isWidget ? '4px 12px' : '8px 16px' };
+  const cellStyle = { ...getTableBodyCellStyle(theme), fontSize: isWidget ? 'max(var(--n-font-min, 0px), 0.75rem)' : '0.875rem', p: isWidget ? '4px 12px' : '8px 16px' };
 
   return (
     <TableRow onClick={() => handleRowClick(transaction)} style={TABLE_ROW_HOVER_STYLE} onMouseEnter={(e) => e.currentTarget.style.background = getTableRowHoverBackground(theme)} onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}>
@@ -471,16 +507,16 @@ const TransactionRow = React.memo(({
               size="small"
               onClick={(e) => { e.stopPropagation(); onToggleFavorite(transaction); }}
               sx={{
-                color: transaction.is_favorite ? '#fbbf24' : theme.palette.text.disabled,
+                color: transaction.is_favorite ? 'var(--n-ink-118)' : theme.palette.text.disabled,
                 transition: 'all 0.2s cubic-bezier(0.4, 0, 0.2, 1)',
                 p: '4px',
                 '&:hover': {
                   transform: 'scale(1.2) rotate(5deg)',
-                  color: '#fbbf24',
-                  background: 'rgba(251, 191, 36, 0.08)'
+                  color: 'var(--n-ink-118)',
+                  background: 'var(--n-fill-119)'
                 },
                 '& svg': {
-                  filter: transaction.is_favorite ? 'drop-shadow(0 0 2px rgba(251, 191, 36, 0.4))' : 'none'
+                  filter: transaction.is_favorite ? 'drop-shadow(0 0 2px var(--n-ink-120))' : 'none'
                 }
               }}
             >
@@ -495,7 +531,7 @@ const TransactionRow = React.memo(({
                 sx={{
                   color: 'text.secondary',
                   fontStyle: 'italic',
-                  fontSize: '0.7rem',
+                  fontSize: 'max(var(--n-font-min, 0px), 0.7rem)',
                   display: 'flex',
                   alignItems: 'center',
                   gap: 0.5,
@@ -503,7 +539,7 @@ const TransactionRow = React.memo(({
                 }}
                 noWrap
               >
-                <NotesIcon sx={{ fontSize: '0.75rem', opacity: 0.7 }} />
+                <NotesIcon sx={{ fontSize: 'max(var(--n-font-min, 0px), 0.75rem)', opacity: 0.7 }} />
                 {transaction.notes}
               </Typography>
             )}
@@ -515,21 +551,17 @@ const TransactionRow = React.memo(({
           <CategoryAutocomplete value={editCategory} onChange={setEditCategory} options={availableCategories} applyToAll={applyToAll} onApplyToAllChange={setApplyToAll} showApplyToAll={editCategory !== editingTransaction.category} />
         ) : <span style={{ cursor: 'pointer', color: 'var(--n-info)' }} onClick={(e) => { e.stopPropagation(); handleEditClick(transaction); }}>{transaction.category}</span>}
       </TableCell>
-      <TableCell align="right" style={{
+      <TableCell align="right" className="n-figure n-amount" style={{
         ...cellStyle,
         color: transaction.price < 0 ? 'var(--n-error)' : 'var(--n-success)',
         fontWeight: 600
       }}>
         {editingTransaction?.identifier === transaction.identifier && !hideActions ? (
-          <TextField value={editPrice} onChange={(e) => setEditPrice(e.target.value)} size="small" type="number" sx={{ width: '80px' }} />
+          <TextField value={editPrice} onChange={(e) => setEditPrice(e.target.value)} error={!isValidPrice(editPrice)} size="small" type="number" sx={{ width: '80px' }} slotProps={{ htmlInput: { min: 0, 'aria-label': t('tx:table.columnAmount') } }} />
         ) : (
           <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end' }}>
             <span>{isBankView && transaction.price >= 0 ? '+' : ''}₪{formatNumber(Math.abs(transaction.price))}</span>
-            {transaction.original_currency && !['ILS', '₪', 'NIS'].includes(transaction.original_currency) && transaction.original_amount && (
-              <Typography variant="caption" sx={{ color: 'text.secondary', fontSize: '0.7rem' }}>
-                ({getCurrencySymbol(transaction.original_currency)}{formatNumber(Math.abs(transaction.original_amount))})
-              </Typography>
-            )}
+            <SentAmount transaction={transaction} />
           </Box>
         )}
       </TableCell>
@@ -551,7 +583,7 @@ const TransactionRow = React.memo(({
           {editingTransaction?.identifier === transaction.identifier ? (
             <>
               <Tooltip title={t('common:actions.save')}>
-                <IconButton onClick={handleSaveClick} sx={{ color: '#4ADE80' }}><CheckIcon /></IconButton>
+                <IconButton onClick={handleSaveClick} sx={{ color: 'var(--n-ink-54)' }}><CheckIcon /></IconButton>
               </Tooltip>
               <Tooltip title={t('common:actions.cancel')}>
                 <IconButton onClick={handleCancelClick} sx={{ color: 'var(--n-error)' }}><CloseIcon /></IconButton>
@@ -646,12 +678,12 @@ const TransactionMobileCardContent = ({
             size="small"
             onClick={(e) => { e.stopPropagation(); onToggleFavorite?.(); }}
             sx={{
-              color: transaction.is_favorite ? '#fbbf24' : theme.palette.text.disabled,
+              color: transaction.is_favorite ? 'var(--n-ink-118)' : theme.palette.text.disabled,
               transition: 'all 0.2s cubic-bezier(0.4, 0, 0.2, 1)',
               p: '4px',
               '&:hover': {
                 transform: 'scale(1.1)',
-                color: '#fbbf24',
+                color: 'var(--n-ink-118)',
               }
             }}
           >
@@ -674,14 +706,17 @@ const TransactionMobileCardContent = ({
               }}>{transaction.notes}</Typography>}
           </Box>
         </Box>
-        <Typography variant="subtitle2" sx={{ fontWeight: 800, color: transaction.price < 0 ? 'var(--n-error)' : 'var(--n-success)' }}>
-          {isBankView && transaction.price >= 0 ? '+' : ''}₪{formatNumber(Math.abs(transaction.price))}
-        </Typography>
+        <Box sx={{ textAlign: 'right' }}>
+          <Typography variant="subtitle2" sx={{ fontWeight: 800, color: transaction.price < 0 ? 'var(--n-error)' : 'var(--n-success)' }}>
+            {isBankView && transaction.price >= 0 ? '+' : ''}₪{formatNumber(Math.abs(transaction.price))}
+          </Typography>
+          {isAdjustedBillPayment(transaction) && <SentAmount transaction={transaction} />}
+        </Box>
       </Box>
       <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', mb: 1 }}>
         {isEditing ? (
           <CategoryAutocomplete value={editCategory || ''} onChange={setEditCategory || (() => { })} options={availableCategories || []} applyToAll={applyToAll || false} onApplyToAllChange={setApplyToAll || (() => { })} showApplyToAll={editCategory !== transaction.category} />
-        ) : <Typography variant="caption" sx={{ color: 'var(--n-info)', background: 'rgba(59, 130, 246, 0.1)', p: '2px 8px', borderRadius: 1 }}>{transaction.category}</Typography>}
+        ) : <Typography variant="caption" sx={{ color: 'var(--n-info)', background: 'var(--n-fill-55)', p: '2px 8px', borderRadius: 1 }}>{transaction.category}</Typography>}
       </Box>
       <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
         <Box sx={{ display: 'flex', alignItems: 'center' }}>

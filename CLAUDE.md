@@ -19,15 +19,15 @@ Nudlers is a personal finance management application built with Next.js that agg
 | Layer | Technology |
 |-------|------------|
 | Framework | Next.js 16+ (Pages Router) |
-| Language | TypeScript / JavaScript |
+| Language | TypeScript 7 / JavaScript |
 | Database | PostgreSQL |
-| UI Framework | Material-UI (MUI) v6 |
+| UI Framework | Material-UI (MUI) v9 |
 | Styling | CSS Variables + MUI ThemeProvider |
 | Testing | Vitest |
-| Component Dev | Storybook 10 |
+| Component Dev | Storybook 11 |
 | Scraping | israeli-bank-scrapers + Puppeteer |
 | Logging | Pino |
-| Runtime | Node.js 22+ |
+| Runtime | Node.js 26+ |
 
 ## Directory Structure
 
@@ -254,6 +254,12 @@ Vendors are categorized into:
 - **Credit Card**: `visaCal`, `max`, `isracard`, `amex`
 - **Standard Banks**: `hapoalim`, `leumi`, `mizrahi`, `discount`, etc.
 - **Beinleumi Group**: `otsarHahayal`, `beinleumi`, `massad`, `pagi`
+
+### Card spending
+
+Every spending figure uses `app/utils/cardSpend.js`: rows from card companies plus manual expenses (vendor `manual` with a price below 0, such as cash), minus the price as signed, so card refunds lower it (a negative total is a net refund). Manual rows with a price above 0 are income and never count, and bank rows never count. Use `cardSpend`, `isSpendRow`, `spendRowSql` or `categorySpendSql`; do not sum `price` or filter by category `Bank`/`Income` yourself. Purchases without a category are `Uncategorized`.
+
+A Cal row that pays another card company's bill counts only its fee once that bill is stored; the rule is in `app/utils/cardBillPayments.js`.
 
 ### Billing Cycle
 

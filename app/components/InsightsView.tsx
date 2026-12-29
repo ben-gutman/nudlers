@@ -10,6 +10,7 @@ import CircularProgress from '@mui/material/CircularProgress';
 import Snackbar from '@mui/material/Snackbar';
 import Alert from '@mui/material/Alert';
 import { useTranslation } from 'react-i18next';
+import type { TFunction } from 'i18next';
 
 import TrendingUpIcon from '@mui/icons-material/TrendingUp';
 import AutorenewIcon from '@mui/icons-material/Autorenew';
@@ -21,6 +22,7 @@ import RefreshIcon from '@mui/icons-material/Refresh';
 
 import { logger } from '../utils/client-logger';
 import { useLocale } from '../context/LocaleContext';
+import BankCostsCard from './BankCostsCard';
 
 type AnomalyType = 'price_hike' | 'new_recurring' | 'category_spike';
 type Severity = 'low' | 'medium' | 'high';
@@ -47,13 +49,13 @@ interface ListResponse {
 const TYPE_META: Record<AnomalyType, { icon: React.ReactNode; tone: string }> = {
     price_hike: { icon: <TrendingUpIcon fontSize="small" />, tone: 'var(--n-warning)' },
     new_recurring: { icon: <AutorenewIcon fontSize="small" />, tone: 'var(--n-primary-500)' },
-    category_spike: { icon: <LocalFireDepartmentIcon fontSize="small" />, tone: '#ec4899' },
+    category_spike: { icon: <LocalFireDepartmentIcon fontSize="small" />, tone: 'var(--n-ink-186)' },
 };
 
 const SEVERITY_TONE: Record<Severity, string> = {
     high: 'var(--n-error)',
     medium: 'var(--n-warning)',
-    low: '#94a3b8',
+    low: 'var(--n-ink-87)',
 };
 
 const InsightsView: React.FC = () => {
@@ -163,6 +165,7 @@ const InsightsView: React.FC = () => {
                     {evaluating ? t('views:insights.evaluating') : t('views:insights.evaluateNow')}
                 </Button>
             </Stack>
+            <BankCostsCard />
             <Stack direction="row" spacing={1} sx={{ flexWrap: 'wrap', gap: 1, mb: 3 }}>
                 <FilterChip
                     label={`${t('views:insights.filterAll')} · ${items.length}`}
@@ -194,7 +197,7 @@ const InsightsView: React.FC = () => {
             )}
             {!loading && !error && visibleItems.length === 0 && (
                 <Box
-                    sx={{
+                    className="n-panel" sx={{
                         textAlign: 'center', py: 8, px: 3,
                         background: 'var(--n-bg-surface)',
                         border: '1px solid var(--n-border)',
@@ -244,7 +247,7 @@ const FilterChip: React.FC<FilterChipProps> = ({ label, selected, onClick, tone,
             height: 32,
             cursor: 'pointer',
             border: `1px solid ${selected ? (tone || 'var(--n-primary)') : 'var(--n-border)'}`,
-            background: selected ? `${tone || 'var(--n-primary)'}22` : 'var(--n-bg-surface)',
+            background: selected ? `color-mix(in srgb, ${tone || 'var(--n-primary)'} 13.33%, transparent)` : 'var(--n-bg-surface)',
             color: 'var(--n-text-primary)',
             fontWeight: selected ? 600 : 500,
             '& .MuiChip-icon': { color: tone || 'inherit' },
@@ -266,7 +269,7 @@ interface AnomalyCardProps {
 function formatRelativePast(
     iso: string,
     locale: 'en' | 'he',
-    t: (k: string, opts?: Record<string, unknown>) => string,
+    t: TFunction<readonly ['views']>,
 ): string {
     const date = new Date(iso);
     if (Number.isNaN(date.getTime())) return '';
@@ -309,7 +312,7 @@ function isoWeekToMonday(label: string): Date | null {
 function extractTxDateLine(
     anomaly: Anomaly,
     locale: 'en' | 'he',
-    t: (k: string, opts?: Record<string, unknown>) => string,
+    t: TFunction<readonly ['views']>,
 ): string | null {
     const fmt = (d: Date) => d.toLocaleDateString(locale === 'he' ? 'he-IL' : 'en-US', {
         day: 'numeric', month: 'short', year: 'numeric',
@@ -357,7 +360,7 @@ const AnomalyCard: React.FC<AnomalyCardProps> = ({ anomaly, onTransition }) => {
 
     return (
         <Box
-            sx={{
+            className="n-panel" sx={{
                 position: 'relative',
                 p: 2.5,
                 background: 'var(--n-bg-surface)',
@@ -389,7 +392,7 @@ const AnomalyCard: React.FC<AnomalyCardProps> = ({ anomaly, onTransition }) => {
                     sx={{
                         width: 36, height: 36, flexShrink: 0,
                         borderRadius: '50%',
-                        background: `${meta.tone}22`,
+                        background: `color-mix(in srgb, ${meta.tone} 13.33%, transparent)`,
                         color: meta.tone,
                         display: 'flex', alignItems: 'center', justifyContent: 'center',
                     }}
@@ -412,10 +415,10 @@ const AnomalyCard: React.FC<AnomalyCardProps> = ({ anomaly, onTransition }) => {
                             size="small"
                             label={t(`views:insights.severity${pascalize(anomaly.severity)}`)}
                             sx={{
-                                height: 20, fontSize: '0.7rem',
-                                background: `${sevTone}22`,
+                                height: 20, fontSize: 'max(var(--n-font-min, 0px), 0.7rem)',
+                                background: `color-mix(in srgb, ${sevTone} 13.33%, transparent)`,
                                 color: sevTone,
-                                border: `1px solid ${sevTone}66`,
+                                border: `1px solid color-mix(in srgb, ${sevTone} 40%, transparent)`,
                             }}
                         />
                     </Stack>

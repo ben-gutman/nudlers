@@ -80,6 +80,7 @@ describe('Sync-all credential preflight', () => {
 
         expect(updateScrapeAudit).toHaveBeenCalledWith(client, 'yahav', 'failed', expect.stringContaining('national ID'));
         const sent = events();
+        expect(sent.find(e => e.event === 'complete')?.data.summary).toMatchObject({ succeededAccounts: 1, failedAccounts: 1 });
         expect(sent.find(e => e.event === 'account_error')?.data).toEqual({
             id: 1, message: expect.stringContaining('national ID'), retriedAttempts: 0
         });
@@ -103,5 +104,6 @@ describe('Sync-all credential preflight', () => {
         expect(vi.mocked(runScraper).mock.calls[1][2].nationalID).toBe('012345678');
         expect(events().filter(e => e.event === 'account_complete').map(e => e.data.id)).toEqual([1, 2]);
         expect(events().some(e => e.event === 'account_error')).toBe(false);
+        expect(events().find(e => e.event === 'complete')?.data.summary).toMatchObject({ succeededAccounts: 2, failedAccounts: 0 });
     });
 });

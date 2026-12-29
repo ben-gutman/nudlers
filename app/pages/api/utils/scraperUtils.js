@@ -22,7 +22,17 @@ import {
   CATEGORY_CACHE_LIMIT,
   HISTORY_CACHE_LIMIT
 } from '../../../utils/constants.js';
+import { minTimeout } from '../../../utils/syncWindow.js';
 import { generateTransactionIdentifier } from './transactionUtils.js';
+import { effectiveAmount, previousAmount } from './amounts.js';
+import { isTrustedVendor, getProviderId, direction, isOppositeDirection, pickBusinessMatch } from './providerIdentity.js';
+import {
+  PENDING_MAX_DAYS, updatesPurchases, normalizeName, daysApart, buildSyncContext, isRedated, canReplacePending, businessKey,
+  sameName, isPendingOpposite, findPendingRows, pairPending, promotePending, redate, moveCachedRow,
+  completesPendingRows, isSameBankMovement, findBankPendingRows, pairBankPending
+} from './purchaseUpdates.js';
+import { isCardBillPayment } from '../../../utils/cardBillPayments.js';
+import { findHeldBillRow, settleCardBills } from './cardBillSettlement.js';
 import { createScraper } from 'israeli-bank-scrapers';
 import { handleHapoalimOtp, isOtpPage } from '../../../scrapers/hapoalimOtp.js';
 import { clearPendingOtp, waitForOtp } from '../scrapers/otp.js';
@@ -254,7 +264,9 @@ export function prepareCredentials(vendor, rawCredentials) {
   } else if (vendor === 'yahav') {
     credentials.username = String(username || '');
     credentials.password = String(password || '');
-    credentials.nationalID = String(rawCredentials.nationalID || rawCredentials.id_number || id || '');
+    // For Yahav, sync-all sends the national ID in id. It is never the login.
+    const nationalID = rawCredentials.nationalID || rawCredentials.id_number || id;
+    credentials.nationalID = typeof nationalID === 'string' ? nationalID.trim() : '';
   } else if (vendor === 'onezero') {
     // OneZero uses email + password and one of two 2FA modes:
     //   1. otpLongTermToken (re-login without SMS)
@@ -267,12 +279,20 @@ export function prepareCredentials(vendor, rawCredentials) {
     } else if (phoneNumber) {
       credentials.phoneNumber = String(phoneNumber);
     }
-  } else if (STANDARD_BANK_VENDORS.includes(vendor) || BEINLEUMI_GROUP_VENDORS.includes(vendor) || vendor === 'igud' || vendor === 'massad' || vendor === 'discount') {
-    // Standard bank login (username + password, sometimes num)
-    credentials.username = username;
+  } else if (STANDARD_BANK_VENDORS.includes(vendor) || BEINLEUMI_GROUP_VENDORS.includes(vendor) || vendor === 'igud' || vendor === 'massad' || vendor === 'discount' || vendor === 'mercantile') {
+    // Standard bank login (username + password, sometimes num).
+    // The login may arrive as username (saved accounts), id or id_number.
+    const login = username || id || rawCredentials.id_number || '';
+    credentials.username = login;
     credentials.password = password;
-    // Include account number (num) if provided for banks that require it
-    if (num) {
+    if (vendor === 'discount' || vendor === 'mercantile') {
+      // These two scrapers read id and num instead of username
+      credentials.id = login;
+      credentials.num = String(
+        num || rawCredentials.bankAccountNumber || rawCredentials.bank_account_number || ''
+      );
+    } else if (num) {
+      // Include account number (num) if provided for banks that require it
       credentials.num = num;
     }
   } else if (vendor === 'isracard' || vendor === 'amex') {
@@ -292,7 +312,7 @@ export function prepareCredentials(vendor, rawCredentials) {
  */
 export function validateCredentials(credentials, vendor) {
   if (vendor === 'yahav') {
-    if (![credentials.username, credentials.password, credentials.nationalID].every(value => typeof value === 'string' && value.length > 0)) {
+    if (![credentials.username, credentials.password, credentials.nationalID].every(value => typeof value === 'string' && value.trim().length > 0)) {
       throw new Error('Invalid credentials for yahav: username, password, and national ID are required. Edit the Yahav connection to add your national ID.');
     }
   } else if (vendor === 'hapoalim') {
@@ -321,14 +341,129 @@ export function validateCredentials(credentials, vendor) {
   }
 }
 
+// Isracard serializes Israeli midnight as a UTC instant. PostgreSQL DATE
+// and the duplicate checks need the issuer's calendar day instead.
+const israelDay = new Intl.DateTimeFormat('sv-SE', {
+  timeZone: 'Asia/Jerusalem', year: 'numeric', month: '2-digit', day: '2-digit'
+});
+
+function isracardDate(value) {
+  if (!value || /^\d{4}-\d{2}-\d{2}$/.test(value)) return value;
+  return israelDay.format(new Date(value));
+}
+
+/** The calendar day a transaction date is stored and matched under. */
+function calendarDay(vendor, value) {
+  return vendor === 'isracard' ? isracardDate(value) : formatLocalDate(new Date(value));
+}
+
+/**
+ * Record the issuer reference on a row stored without one, so that no second
+ * purchase can also be taken for it. Never touches rows where provider_id is NULL.
+ * False if the row cannot stand for this reference.
+ */
+async function claimRow(client, identifier, vendor, providerId, historyCache) {
+  const result = await client.query(
+    `UPDATE transactions AS t SET provider_id = $1 WHERE t.identifier = $2 AND t.vendor = $3 AND t.provider_id = ''
+     AND NOT EXISTS (SELECT 1 FROM transactions o WHERE o.vendor = t.vendor AND o.date = t.date
+       AND LOWER(TRIM(o.name)) = LOWER(TRIM(t.name)) AND o.price = t.price
+       AND COALESCE(o.account_number, '') = COALESCE(t.account_number, '') AND o.provider_id = $1)`,
+    [providerId, identifier, vendor]
+  );
+  if (result.rowCount === 0) {
+    // Another sync may have claimed it for this same purchase.
+    const current = await client.query('SELECT provider_id FROM transactions WHERE identifier = $1 AND vendor = $2', [identifier, vendor]);
+    return current.rows[0]?.provider_id === providerId;
+  }
+  const cached = historyCache?.idMap.get(identifier);
+  if (cached) cached.provider_id = providerId;
+  return true;
+}
+
+/**
+ * Set to 0 the row that was stored at the full amount of a charge of 0, so that the
+ * transaction is then found at its new price instead of being saved a second time.
+ * A row whose price was edited no longer matches and is left alone.
+ * @returns {Promise<boolean>} whether a row was corrected
+ */
+async function zeroStoredCharge(client, transaction, vendor, accountNumber, historyCache, syncContext) {
+  const previous = previousAmount(transaction);
+  if (effectiveAmount(transaction, vendor) !== 0 || previous === 0) return false;
+  const day = calendarDay(vendor, transaction.date);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day || '')) return false;
+
+  const name = normalizeName(transaction.description);
+  const reference = 'providerIdentifier' in transaction ? transaction.providerIdentifier : (transaction.identifier || null);
+  const providerId = getProviderId(vendor, transaction.status, reference);
+  // Its own identifier, and the hash it gets when another row holds that one.
+  const identifiers = [
+    transaction.identifier || generateTransactionIdentifier(transaction, vendor, accountNumber),
+    generateTransactionIdentifier(transaction, vendor, accountNumber)
+  ];
+  // The provider_id the row will have, which is part of the unique key.
+  const newProviderId = `CASE WHEN t.provider_id = '' THEN COALESCE($2::text, '') ELSE t.provider_id END`;
+  // A unique violation would abort the whole sync.
+  const keyIsFree = `NOT EXISTS (SELECT 1 FROM transactions o WHERE o.vendor = t.vendor AND o.identifier <> t.identifier
+    AND o.date = t.date AND LOWER(TRIM(o.name)) = LOWER(TRIM(t.name)) AND o.price = 0
+    AND COALESCE(o.account_number, '') = COALESCE(t.account_number, '')
+    AND COALESCE(o.provider_id, '') = COALESCE(${newProviderId}, ''))`;
+
+  // Without the list of what was sent, only the row's own reference is proof enough.
+  const found = await client.query(
+    `SELECT identifier, provider_id, date::text AS date, account_number FROM transactions t
+     WHERE t.vendor = $1 AND COALESCE(t.account_number, '') = $3 AND LOWER(TRIM(t.name)) = $4
+       AND t.status = 'completed' AND ABS(t.price - $5::numeric) < 0.005 AND ABS(t.date - $6::date) <= 1
+       AND (t.identifier = ANY($7) OR t.provider_id = $2::text
+         OR ($8::boolean AND t.date = $6::date AND COALESCE(t.provider_id, '') = ''))
+       AND ${keyIsFree}
+     ORDER BY (t.identifier = ANY($7) OR t.provider_id = $2::text) IS TRUE DESC, t.date, t.identifier`,
+    [vendor, providerId, accountNumber || '', name, previous, day, identifiers, !!syncContext]
+  );
+
+  // Two fees of one name, one waived and one charged: the charged row stays.
+  const row = found.rows.find(candidate => {
+    const charged = (syncContext?.sent || []).filter(sent =>
+      sent.date === candidate.date && sent.name === name && Math.abs(sent.price - previous) < 0.005);
+    if (charged.length === 0) return true;
+    // Unless the row carries this transaction's reference and none of theirs.
+    return providerId !== null && candidate.provider_id === providerId &&
+      !charged.some(sent => getProviderId(vendor, 'completed', sent.reference) === providerId);
+  });
+  if (!row) return false;
+
+  const updated = await client.query(
+    `UPDATE transactions AS t SET price = 0, provider_id = ${newProviderId}
+     WHERE t.vendor = $1 AND t.identifier = $3 AND ${keyIsFree}
+     RETURNING provider_id`,
+    [vendor, providerId, row.identifier]
+  );
+  if (updated.rowCount === 0) return false;
+
+  const cached = historyCache?.idMap.get(row.identifier);
+  if (cached) {
+    cached.price = 0;
+    cached.provider_id = updated.rows[0].provider_id;
+  }
+  // The old key would swallow a later charge of the same amount.
+  historyCache?.businessKeys.delete(businessKey(row.date, name, previous, row.account_number));
+  return true;
+}
+
 /**
  * Insert a transaction into the database
  * @param {boolean} isBank - Whether this is a bank transaction (true) or credit card (false)
+ * @param {ReturnType<typeof buildSyncContext> | null} [syncContext] - What the company sent for this account
  */
-export async function insertTransaction(client, transaction, vendor, accountNumber, defaultCurrency, categorizationRules = [], updateCategoryOnRescrape = false, categoryMappings = {}, isBank = false, billingCycleStartDay = 10, historyCache = null) {
+export async function insertTransaction(client, transaction, vendor, accountNumber, defaultCurrency, categorizationRules = [], updateCategoryOnRescrape = false, categoryMappings = {}, isBank = false, billingCycleStartDay = 10, historyCache = null, syncContext = null) {
+  const corrected = await zeroStoredCharge(client, transaction, vendor, accountNumber, historyCache, syncContext);
+  const result = await saveTransaction(client, transaction, vendor, accountNumber, defaultCurrency, categorizationRules, updateCategoryOnRescrape, categoryMappings, isBank, billingCycleStartDay, historyCache, syncContext);
+  return corrected && result.duplicated ? { ...result, updated: true } : result;
+}
+
+async function saveTransaction(client, transaction, vendor, accountNumber, defaultCurrency, categorizationRules, updateCategoryOnRescrape, categoryMappings, isBank, billingCycleStartDay, historyCache, syncContext) {
   const {
-    date,
-    processedDate,
+    date: purchase,
+    processedDate: processing,
     originalAmount,
     originalCurrency,
     chargedAmount,
@@ -340,6 +475,10 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
     category: scraperCategory,
     installments
   } = transaction;
+
+  const isIsracard = vendor === 'isracard';
+  const date = isIsracard ? isracardDate(purchase) : purchase;
+  const processedDate = isIsracard ? isracardDate(processing) : processing;
 
   // Use either top-level or nested installments data
   const finalInstallmentsNumber = transaction.installmentsNumber || installments?.number || null;
@@ -397,8 +536,81 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
   }
 
   // 2. Identifier & Collision Check
+  // The issuer's own reference, never the fallback hash used after a collision.
+  const providerIdentifier = 'providerIdentifier' in transaction ? transaction.providerIdentifier : (identifier || null);
+  const providerId = getProviderId(vendor, status, providerIdentifier);
+  const finalPrice = effectiveAmount(transaction, vendor);
+  const incomingDirection = direction(originalAmount, finalPrice);
   const txId = identifier || generateTransactionIdentifier(transaction, vendor, accountNumber);
-  const newDateStr = formatLocalDate(new Date(date));
+  const newDateStr = calendarDay(vendor, purchase);
+  const normalizedName = normalizeName(description);
+  const normalizedPrice = Math.abs(finalPrice);
+
+  // Processed (billing) date
+  let finalProcessedDate = processedDate || date;
+  if (!isBank && (!processedDate || new Date(processedDate).getTime() === new Date(date).getTime())) {
+    const billingStartDay = billingCycleStartDay || 10;
+    const d = isIsracard ? new Date(date + 'T00:00:00') : new Date(date);
+    if (d.getDate() >= billingStartDay) {
+      finalProcessedDate = formatLocalDate(new Date(d.getFullYear(), d.getMonth() + 1, billingStartDay - 1));
+    }
+  }
+
+  // This transaction, as it would be stored.
+  const incoming = {
+    vendor, accountNumber, identifier: txId, reference: String(identifier), rawDate: date, date: newDateStr,
+    description,
+    processedDate: finalProcessedDate, name: normalizedName, price: finalPrice, originalAmount, originalCurrency,
+    chargedCurrency: defaultCurrency, type, memo, status: status || 'completed',
+    installmentsNumber: finalInstallmentsNumber, installmentsTotal: finalInstallmentsTotal, providerId,
+    category: finalCategory, categorySource, ruleMatched: ruleDetails
+  };
+  const completesPending = completesPendingRows(vendor) && status !== 'pending';
+  // Banks match pending rows by stricter rules than cards.
+  const completesBankPending = completesPending && !updatesPurchases(vendor);
+  // A later installment is a charge of its own, never what a pending row became.
+  const firstPayment = (finalInstallmentsNumber || 1) <= 1;
+
+  // A stored row that this pending or completed refund or purchase must not be taken for.
+  const isOpposite = (row) => updatesPurchases(vendor) && isPendingOpposite(row, incoming);
+
+  // Null if the pending row could not be taken.
+  const promote = async (row, overrides = {}) => {
+    const sent = { ...incoming, ...overrides };
+    const stored = await promotePending(client, row, sent);
+    if (!stored) return null;
+    moveCachedRow(historyCache, row, txId, { ...sent, name: stored.name }, stored.category, stored.category_source);
+    return { success: true, duplicated: true, updated: true, category: stored.category, categorySource: stored.category_source };
+  };
+
+  // Whether another row already stands for this purchase at its new date, typically an old double.
+  const heldByAnother = async (own, ownProviderId) => {
+    const result = await client.query(
+      `SELECT identifier, provider_id, original_amount, price, status FROM transactions WHERE vendor = $1 AND date = $2 AND LOWER(TRIM(name)) = ANY($3) AND ABS(price) = $4 AND COALESCE(account_number, '') = $5 AND identifier <> $6`,
+      [vendor, date, [normalizedName, normalizeName(own.name)], normalizedPrice, accountNumber || '', own.identifier]
+    );
+    // While pairing, a pending row there may still move to another completion.
+    const rows = result.rows.filter(row => !isOpposite(row) && !(syncContext?.collect && row.status === 'pending'));
+    return !!pickBusinessMatch(rows, providerId, incomingDirection) ||
+      // The row that would break the unique index.
+      rows.some(row => Number(row.price) === Number(finalPrice) && (row.provider_id || '') === (ownProviderId || ''));
+  };
+
+  // A bill payment whose price was changed is found by the amount that was sent,
+  // before the lookups by price would save the full amount a second time.
+  if (isCardBillPayment(vendor, description)) {
+    const identifiers = [txId, generateTransactionIdentifier(transaction, vendor, accountNumber)];
+    const held = await findHeldBillRow(client, incoming, identifiers, syncContext);
+    if (held) {
+      if (held.status === 'pending' && completesPending) {
+        const promoted = await promote(held, { price: held.price });
+        if (promoted) return promoted;
+      } else if (providerId !== null && held.provider_id === '') {
+        await claimRow(client, held.identifier, vendor, providerId, historyCache);
+      }
+      return { success: true, duplicated: true, category: held.category, categorySource: held.category_source };
+    }
+  }
 
   let existingTx = null;
   const cachedTx = historyCache?.idMap.get(txId);
@@ -407,17 +619,22 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
     existingTx = {
       identifier: txId,
       name: cachedTx.name,
+      account_number: cachedTx.account_number,
       price: cachedTx.price,
       date: cachedTx.date,
       category: cachedTx.category,
       category_source: cachedTx.category_source,
       installments_number: cachedTx.installments_number,
-      installments_total: cachedTx.installments_total
+      installments_total: cachedTx.installments_total,
+      provider_id: cachedTx.provider_id,
+      original_amount: cachedTx.original_amount,
+      original_currency: cachedTx.original_currency,
+      status: cachedTx.status
     };
   } else {
     // Cache miss or too old - hit database
     const existing = await client.query(
-      'SELECT identifier, name, price, date, category, category_source, installments_number, installments_total FROM transactions WHERE identifier = $1 AND vendor = $2',
+      'SELECT identifier, name, price, date, category, category_source, installments_number, installments_total, account_number, provider_id, original_amount, original_currency, status FROM transactions WHERE identifier = $1 AND vendor = $2',
       [txId, vendor]
     );
     if (existing.rows.length > 0) existingTx = existing.rows[0];
@@ -427,17 +644,89 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
     const normalizedDbName = (existingTx.name || '').trim().toLowerCase();
     const normalizedNewName = (description || '').trim().toLowerCase();
     const dbPrice = Math.abs(existingTx.price || 0);
-    const newPrice = Math.abs(chargedAmount || originalAmount || 0);
+    const newPrice = Math.abs(finalPrice);
     const dbDateStr = existingTx.date instanceof Date ? formatLocalDate(existingTx.date) : existingTx.date;
+
+    // Replaying an existing issuer ID may encounter the old UTC date.
+    // Keep the original row without widening the business-key search.
+    const legacyDate = isIsracard && identifier && accountNumber && existingTx.account_number === accountNumber &&
+      Number(existingTx.price) === Number(finalPrice) &&
+      dbDateStr === new Date(purchase).toISOString().slice(0, 10);
+
+    // A refund that reuses the purchase's reference, or a pending row with this
+    // identifier that another purchase has since claimed.
+    const otherPurchase = isOpposite(existingTx) || (providerId !== null && (
+      (existingTx.provider_id != null && isOppositeDirection(existingTx, incomingDirection)) ||
+      (!!existingTx.provider_id && existingTx.provider_id !== providerId)));
+
+    const storedRow = { ...existingTx, identifier: txId, date: dbDateStr };
+
+    // A row under this identifier is pending, and the pairing has chosen a row.
+    if (syncContext?.pendingRow && completesPending && existingTx.status === 'pending') {
+      if (syncContext.pendingRow.identifier === txId) {
+        const promoted = await promote(syncContext.pendingRow);
+        if (promoted) return promoted;
+      }
+      // Otherwise it waits for that row's own completion to free the identifier.
+      if (syncContext.onlyPromote) return { success: true, blocked: true };
+    }
+
+    // The pending row has this identifier and the purchase is now completed.
+    if (completesPending && !completesBankPending && existingTx.status === 'pending' && !otherPurchase &&
+      sameName(existingTx.name, description) && String(existingTx.account_number || '') === String(accountNumber || '') &&
+      daysApart(dbDateStr, newDateStr) <= PENDING_MAX_DAYS && canReplacePending(storedRow, incoming)) {
+      if (dbDateStr !== newDateStr && await heldByAnother(storedRow, providerId ?? existingTx.provider_id)) {
+        return { success: true, duplicated: true, category: existingTx.category, categorySource: existingTx.category_source };
+      }
+      // This row may be another completion's, so it is paired with the rest.
+      if (syncContext?.collect) {
+        const candidates = await findPendingRows(client, incoming, syncContext);
+        if (!candidates.some(row => row.identifier === txId)) candidates.push(storedRow);
+        return { success: true, waiting: { purchase: incoming, candidates } };
+      }
+      const promoted = await promote(storedRow);
+      if (promoted) return promoted;
+    }
 
     const isCollision = (normalizedDbName !== normalizedNewName && !normalizedDbName.includes(normalizedNewName) && !normalizedNewName.includes(normalizedDbName)) ||
       (Math.abs(dbPrice - newPrice) > 0.01) ||
-      (dbDateStr !== newDateStr);
+      (dbDateStr !== newDateStr && !legacyDate) ||
+      otherPurchase;
 
-    if (isCollision) {
+    if (completesBankPending && existingTx.status === 'pending') {
+      if (isSameBankMovement(storedRow, incoming, syncContext)) {
+        const promoted = await promote(storedRow);
+        if (promoted) return promoted;
+      } else if (!isCollision && syncContext?.collect) {
+        // The same reference with a longer or shorter name: paired like any other.
+        const candidates = await findBankPendingRows(client, incoming);
+        if (candidates.length > 0) return { success: true, waiting: { purchase: incoming, candidates } };
+      }
+    }
+
+    // The same purchase sent again, dated a day earlier or later. Only on the
+    // issuer's own reference, never on the fallback hash.
+    const redated = isCollision && !otherPurchase && updatesPurchases(vendor) &&
+      String(identifier) === String(providerIdentifier) &&
+      getProviderId(vendor, 'completed', providerIdentifier) !== null &&
+      isRedated(storedRow, incoming, syncContext);
+
+    if (redated) {
+      if (await heldByAnother(storedRow, existingTx.provider_id)) {
+        return { success: true, duplicated: true, category: existingTx.category, categorySource: existingTx.category_source };
+      }
+      await redate(client, txId, incoming);
+      const movedStatus = existingTx.status === 'completed' ? 'completed' : incoming.status;
+      moveCachedRow(historyCache, storedRow, txId, { ...incoming, status: movedStatus, providerId: null },
+        existingTx.category, existingTx.category_source);
+    } else if (isCollision) {
       logger.warn({ txId, vendor, dbName: existingTx.name, newName: description }, '[Scraper] Identifier collision! Fallback ID.');
       const fallbackId = generateTransactionIdentifier(transaction, vendor, accountNumber);
-      return insertTransaction(client, { ...transaction, identifier: fallbackId }, vendor, accountNumber, defaultCurrency, categorizationRules, updateCategoryOnRescrape, categoryMappings, isBank, billingCycleStartDay, historyCache);
+      return saveTransaction(client, { ...transaction, identifier: fallbackId, providerIdentifier }, vendor, accountNumber, defaultCurrency, categorizationRules, updateCategoryOnRescrape, categoryMappings, isBank, billingCycleStartDay, historyCache, syncContext);
+    }
+
+    if (providerId !== null && existingTx.provider_id === '') {
+      await claimRow(client, txId, vendor, providerId, historyCache);
     }
 
     // Check if we need to update category or installments
@@ -475,32 +764,78 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
       return { success: true, duplicated: true, updated: true, newCategory: finalCategory, categorySource, oldCategory: existingTx.category };
     }
 
-    return { success: true, duplicated: true, updated: false, category: existingTx.category, categorySource: existingTx.category_source };
+    return { success: true, duplicated: true, updated: redated, category: existingTx.category, categorySource: existingTx.category_source };
   }
 
-  const normalizedName = (description || '').trim().toLowerCase();
-  const normalizedPrice = Math.abs(chargedAmount || originalAmount || 0);
-  const finalPrice = chargedAmount || originalAmount || 0;
   const currentKey = `${newDateStr}|${normalizedName}|${normalizedPrice.toFixed(2)}|${accountNumber || ''}`;
+
+  // The pending row chosen for this purchase, together with the account's others.
+  if (syncContext?.pendingRow) {
+    const promoted = await promote(syncContext.pendingRow);
+    if (promoted) return promoted;
+    if (syncContext.onlyPromote) return { success: true, blocked: true };
+  }
 
   // 3. Business Key Check
   let businessMatch = null;
-  if (historyCache?.businessKeys.has(currentKey)) {
+  // The cache holds one row per key, which cannot tell references apart.
+  if (providerId === null && historyCache?.businessKeys.has(currentKey)) {
     const cachedInfo = historyCache.businessKeys.get(currentKey);
     // Cached info doesn't have identifier/total, so we might still need a DB hit if we want to update
     if (finalInstallmentsTotal && (!cachedInfo.installments_total || cachedInfo.installments_total <= 1)) {
       // Intentional DB hit to get full info for update
+    } else if (completesPending && cachedInfo.status === 'pending') {
+      // Intentional DB hit to complete the pending row
+    } else if (isOpposite(cachedInfo)) {
+      // Intentional DB hit: the cached row is the refund, or what it refunds
     } else {
       return { success: true, duplicated: true, category: cachedInfo.category, categorySource: cachedInfo.category_source };
     }
   }
 
-  const businessKeyCheck = await client.query(
-    `SELECT identifier, category, category_source, installments_total FROM transactions WHERE vendor = $1 AND date = $2 AND LOWER(TRIM(name)) = $3 AND ABS(price) = $4 AND COALESCE(account_number, '') = $5`,
-    [vendor, date, normalizedName, normalizedPrice, accountNumber || '']
-  );
-  if (businessKeyCheck.rows.length > 0) {
-    const match = businessKeyCheck.rows[0];
+  const findBusinessMatch = async () => {
+    const result = await client.query(
+      `SELECT identifier, category, category_source, installments_total, provider_id, original_amount, price, status, name, date::text AS date, account_number FROM transactions WHERE vendor = $1 AND date = $2 AND (LOWER(TRIM(name)) = $3 OR provider_id = $6) AND ABS(price) = $4 AND COALESCE(account_number, '') = $5`,
+      [vendor, date, normalizedName, normalizedPrice, accountNumber || '', providerId]
+    );
+    // A row with this reference may carry the longer name it had while pending.
+    const rows = result.rows.filter(row => !isOpposite(row) && (providerId === null ||
+      row.provider_id !== providerId || row.name == null || sameName(row.name, normalizedName)));
+    return pickBusinessMatch(rows, providerId, incomingDirection);
+  };
+
+  // False if the row could not be claimed for this transaction.
+  const claim = async (row) => providerId === null || row.provider_id !== '' ||
+    claimRow(client, row.identifier, vendor, providerId, historyCache);
+
+  let match = await findBusinessMatch();
+  const takesPending = completesPending && firstPayment;
+  const pendingMatch = takesPending && match?.status === 'pending' && !isOppositeDirection(match, incomingDirection) &&
+    (!completesBankPending || isSameBankMovement(match, incoming, syncContext))
+    ? match : null;
+
+  // A new purchase that pending rows could become waits for the rest of the account.
+  if (syncContext?.collect && completesBankPending && !match) {
+    const candidates = await findBankPendingRows(client, incoming);
+    if (candidates.length > 0) return { success: true, waiting: { purchase: incoming, candidates } };
+  }
+  if (syncContext?.collect && takesPending && !completesBankPending && (!match || pendingMatch)) {
+    const candidates = await findPendingRows(client, incoming, syncContext);
+    if (pendingMatch && !candidates.some(row => row.identifier === pendingMatch.identifier)) candidates.push(pendingMatch);
+    if (candidates.length > 0) return { success: true, waiting: { purchase: incoming, candidates } };
+  }
+
+  if (pendingMatch) {
+    const promoted = await promote(pendingMatch);
+    if (promoted) return promoted;
+    match = await findBusinessMatch();
+  }
+  if (match && !await claim(match)) {
+    // It went to another purchase since it was read.
+    match = await findBusinessMatch();
+    if (match) await claim(match);
+  }
+  if (match) {
     if (finalInstallmentsTotal && (!match.installments_total || match.installments_total <= 1)) {
       await client.query(
         `UPDATE transactions SET installments_number = $1, installments_total = $2 WHERE identifier = $3 AND vendor = $4`,
@@ -511,14 +846,25 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
     return { success: true, duplicated: true, category: match.category, categorySource: match.category_source };
   }
 
-  // 4. Installment Logic (Still DB-based as it is rarer and location-sensitive)
+  // 4. A completed purchase replaces its pending row, dated or priced differently.
+  // Never for banks: only the pairing sees enough to tell that one row fits.
+  if (completesPending && !completesBankPending && firstPayment) {
+    const [pendingRow] = await findPendingRows(client, incoming, syncContext);
+    if (pendingRow) {
+      const promoted = await promote(pendingRow);
+      if (promoted) return promoted;
+    }
+  }
+
+  // 5. Installment Logic (Still DB-based as it is rarer and location-sensitive)
   if (finalInstallmentsTotal > 1) {
     const totalMatchCheck = await client.query(
-      `SELECT identifier, category, category_source FROM transactions WHERE vendor = $1 AND ABS(date - $2) <= 1 AND LOWER(TRIM(name)) = $3 AND (ABS(price) = $4 OR ABS(original_amount) = $4) AND (installments_total IS NULL OR installments_total <= 1)`,
+      `SELECT identifier, category, category_source, provider_id, original_amount, price, status FROM transactions WHERE vendor = $1 AND ABS(date - $2) <= 1 AND LOWER(TRIM(name)) = $3 AND (ABS(price) = $4 OR ABS(original_amount) = $4) AND (installments_total IS NULL OR installments_total <= 1)${completesPending ? " AND status IS DISTINCT FROM 'pending'" : ''}`,
       [vendor, date, normalizedName, Math.abs(originalAmount || chargedAmount)]
     );
-    if (totalMatchCheck.rows.length > 0) {
-      const match = totalMatchCheck.rows[0];
+    const match = pickBusinessMatch(totalMatchCheck.rows.filter(row => !isOpposite(row)), providerId, incomingDirection);
+    // An unclaimable row has gone to another purchase, so insert this one.
+    if (match && await claim(match)) {
       // Update installments if missing
       await client.query(
         `UPDATE transactions SET installments_number = $1, installments_total = $2 WHERE identifier = $3 AND vendor = $4`,
@@ -528,34 +874,32 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
     }
   }
 
-  // 5. Build Processed Date
-  let finalProcessedDate = processedDate || date;
-  if (!isBank && (!processedDate || new Date(processedDate).getTime() === new Date(date).getTime())) {
-    const billingStartDay = billingCycleStartDay || 10;
-    if (new Date(date).getDate() >= billingStartDay) {
-      const d = new Date(date);
-      finalProcessedDate = formatLocalDate(new Date(d.getFullYear(), d.getMonth() + 1, billingStartDay - 1));
-    }
-  }
-
   // 6. Final Insert
   const transactionType = isBank ? 'bank' : 'credit_card';
+  const storedProviderId = providerId ?? (isTrustedVendor(vendor) ? '' : null);
   try {
-    await client.query(
-      `INSERT INTO transactions (identifier, vendor, date, name, price, category, type, processed_date, original_amount, original_currency, charged_currency, memo, status, installments_number, installments_total, account_number, category_source, rule_matched, transaction_type) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19) ON CONFLICT (identifier, vendor) DO NOTHING`,
-      [txId, vendor, date, description || '', finalPrice, finalCategory, type, finalProcessedDate, originalAmount, originalCurrency, defaultCurrency, memo, status || 'completed', finalInstallmentsNumber, finalInstallmentsTotal, accountNumber, categorySource, ruleDetails, transactionType]
+    const inserted = await client.query(
+      `INSERT INTO transactions (identifier, vendor, date, name, price, category, type, processed_date, original_amount, original_currency, charged_currency, memo, status, installments_number, installments_total, account_number, category_source, rule_matched, transaction_type, provider_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20) ON CONFLICT DO NOTHING`,
+      [txId, vendor, date, description || '', finalPrice, finalCategory, type, finalProcessedDate, originalAmount, originalCurrency, defaultCurrency, memo, status || 'completed', finalInstallmentsNumber, finalInstallmentsTotal, accountNumber, categorySource, ruleDetails, transactionType, storedProviderId]
     );
+    // No conflict target: a unique violation would abort the whole sync transaction.
+    if (inserted.rowCount === 0) return { success: true, duplicated: true };
     if (historyCache) {
       historyCache.idMap.set(txId, {
+        account_number: accountNumber,
         name: description,
         price: finalPrice,
         date: newDateStr,
         category: finalCategory,
         category_source: categorySource,
         installments_number: finalInstallmentsNumber,
-        installments_total: finalInstallmentsTotal
+        installments_total: finalInstallmentsTotal,
+        provider_id: storedProviderId,
+        original_amount: originalAmount,
+        original_currency: originalCurrency,
+        status: incoming.status
       });
-      historyCache.businessKeys.set(currentKey, { category: finalCategory, category_source: categorySource });
+      historyCache.businessKeys.set(currentKey, { category: finalCategory, category_source: categorySource, status: incoming.status, price: finalPrice });
     }
   } catch (err) {
     if (err.code === '23505') {
@@ -574,7 +918,7 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
  */
 export async function checkCardOwnership(client, accountNumber, vendor, currentCredentialId) {
   const result = await client.query(
-    `SELECT co.id, vc.nickname, co.account_number 
+    `SELECT co.id, co.credential_id, vc.nickname, co.account_number 
      FROM card_ownership co 
      JOIN vendor_credentials vc ON co.credential_id = vc.id 
      WHERE co.account_number = $1 AND co.vendor = $2 AND co.credential_id != $3`,
@@ -613,13 +957,41 @@ export async function claimCardOwnership(client, accountNumber, vendor, credenti
 }
 
 /**
- * Insert a scrape audit row
+ * Whether the owner's newest sync succeeded and returned this account.
+ * True only with positive evidence: an inactive owner, or one whose newest sync
+ * failed or left no report, does not count.
+ * @param {any} client
+ * @param {number} ownerCredentialId
+ * @param {string} accountNumber
  */
-export async function insertScrapeAudit(client, triggeredBy, vendor, startDate, message = 'Scrape initiated') {
+export async function ownerStillReturns(client, ownerCredentialId, accountNumber) {
   const result = await client.query(
-    `INSERT INTO scrape_events (triggered_by, vendor, start_date, status, message)
-     VALUES ($1, $2, $3, $4, $5) RETURNING id`,
-    [triggeredBy, vendor, startDate, 'started', message]
+    `SELECT 1 FROM vendor_credentials vc
+     WHERE vc.id = $1 AND vc.is_active
+       AND (SELECT e.status = 'success' AND (e.report_json->'returnedAccounts') ? $2
+            FROM scrape_events e
+            WHERE e.report_json->>'credentialId' = $3::text
+            ORDER BY e.id DESC LIMIT 1)`,
+    [ownerCredentialId, String(accountNumber), String(ownerCredentialId)]
+  );
+  return result.rows.length > 0;
+}
+
+/**
+ * Insert a scrape audit row
+ * @param {any} client
+ * @param {string} triggeredBy
+ * @param {string} vendor
+ * @param {Date} startDate
+ * @param {string} [message]
+ * @param {number | null} [credentialId] - Kept in report_json, so a sync that
+ *   never writes its report still counts as this login's newest one.
+ */
+export async function insertScrapeAudit(client, triggeredBy, vendor, startDate, message = 'Scrape initiated', credentialId = null) {
+  const result = await client.query(
+    `INSERT INTO scrape_events (triggered_by, vendor, start_date, status, message, report_json)
+     VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
+    [triggeredBy, vendor, startDate, 'started', message, credentialId != null ? { credentialId } : null]
   );
   return result.rows[0]?.id;
 }
@@ -665,12 +1037,14 @@ export async function updateScrapeAudit(client, auditId, status, message, report
 }
 
 /**
- * Update last_synced_at on a credential
+ * Update last_synced_at on a credential. A login that worked is no longer refused.
  */
 export async function updateCredentialLastSynced(client, credentialId) {
   if (!credentialId) return;
   await client.query(
-    `UPDATE vendor_credentials SET last_synced_at = CURRENT_TIMESTAMP WHERE id = $1`,
+    `UPDATE vendor_credentials
+     SET last_synced_at = CURRENT_TIMESTAMP, login_refused_type = NULL, login_refused_at = NULL
+     WHERE id = $1`,
     [credentialId]
   );
 }
@@ -1331,13 +1705,18 @@ export async function getLogHttpRequestsSetting(client) {
   return result.rows.length > 0 ? result.rows[0].value === true || result.rows[0].value === 'true' : false;
 }
 
-export async function getScraperTimeout(client) {
+/**
+ * The configured scraper time limit, raised to the company's minimum.
+ * @param {any} client
+ * @param {string} [vendor]
+ */
+export async function getScraperTimeout(client, vendor) {
   const result = await client.query(FETCH_SETTING_SQL, [APP_SETTINGS_KEYS.SCRAPER_TIMEOUT]);
   if (result.rows.length === 0 || result.rows[0].value === null || result.rows[0].value === undefined || result.rows[0].value === '') {
-    return DEFAULT_SCRAPER_TIMEOUT;
+    return minTimeout(vendor, DEFAULT_SCRAPER_TIMEOUT);
   }
   const val = parseInt(result.rows[0].value, 10);
-  return isNaN(val) ? DEFAULT_SCRAPER_TIMEOUT : val;
+  return minTimeout(vendor, isNaN(val) ? DEFAULT_SCRAPER_TIMEOUT : val);
 }
 
 export async function getBillingCycleStartDay(client) {
@@ -1374,7 +1753,7 @@ export async function getScrapeRetries(client) {
 async function fetchHistoryCache(client, vendor) {
   try {
     const result = await client.query(
-      `SELECT identifier, name, price, date, category, category_source, account_number, installments_number, installments_total
+      `SELECT identifier, name, price, date, category, category_source, account_number, installments_number, installments_total, provider_id, original_amount, original_currency, status
        FROM transactions
        WHERE vendor = $1
        AND date >= CURRENT_DATE - INTERVAL '120 days'
@@ -1387,7 +1766,7 @@ async function fetchHistoryCache(client, vendor) {
     const nameToCategory = new Map(); // name -> category (most recent)
 
     for (const row of result.rows) {
-      const dateStr = row.date instanceof Date ? row.date.toISOString().split('T')[0] : String(row.date).split('T')[0];
+      const dateStr = row.date instanceof Date ? formatLocalDate(row.date) : String(row.date).split('T')[0];
       const name = (row.name || '').trim().toLowerCase();
       const priceVal = Math.abs(row.price || 0);
       const priceStr = priceVal.toFixed(2);
@@ -1397,19 +1776,24 @@ async function fetchHistoryCache(client, vendor) {
         category: row.category,
         category_source: row.category_source,
         installments_number: row.installments_number,
-        installments_total: row.installments_total
+        installments_total: row.installments_total,
+        status: row.status
       };
 
       if (row.identifier) {
         idMap.set(row.identifier, {
+          account_number: accNum,
           name,
-          price: priceVal,
+          price: row.price,
           date: dateStr,
+          provider_id: row.provider_id,
+          original_amount: row.original_amount,
+          original_currency: row.original_currency,
           ...installmentInfo
         });
       }
 
-      businessKeys.set(`${dateStr}|${name}|${priceStr}|${accNum}`, installmentInfo);
+      businessKeys.set(`${dateStr}|${name}|${priceStr}|${accNum}`, { ...installmentInfo, price: row.price });
 
       // Build name -> category map (skipping uncategorized)
       if (row.category && row.category !== 'N/A' && row.category !== '' && row.category.toLowerCase() !== 'uncategorized' && !nameToCategory.has(name)) {
@@ -1421,6 +1805,19 @@ async function fetchHistoryCache(client, vendor) {
   } catch (err) {
     logger.error({ error: err.message, vendor }, '[History Cache] Failed to fetch history');
     return { idMap: new Map(), businessKeys: new Map(), nameToCategory: new Map() };
+  }
+}
+
+/** Runs inside the sync's transaction; a failure must not lose what was synced. */
+async function settleStoredCardBills(client) {
+  await client.query('SAVEPOINT card_bills');
+  try {
+    const settled = await settleCardBills(client);
+    await client.query('RELEASE SAVEPOINT card_bills');
+    if (settled > 0) logger.info({ settled }, '[Card Bills] Settled payments of stored card bills');
+  } catch (err) {
+    await client.query('ROLLBACK TO SAVEPOINT card_bills');
+    logger.error({ error: err.message }, '[Card Bills] Settlement failed, rows left as they are');
   }
 }
 
@@ -1437,7 +1834,7 @@ export async function processScrapedAccounts({
   onTransactionProcessed = null,
   onAccountStarted = null
 }) {
-  /** @type {{ accounts: number; transactions: number; savedTransactions: number; duplicateTransactions: number; updatedTransactions: number; bankTransactions: number; cachedCategories: number; ruleCategories: number; scraperCategories: number; skippedCards: number; processedTransactions: any[] }} */
+  /** @type {{ accounts: number; transactions: number; savedTransactions: number; duplicateTransactions: number; updatedTransactions: number; bankTransactions: number; cachedCategories: number; ruleCategories: number; scraperCategories: number; skippedCards: number; changedOwnerCards: number; credentialId: number; returnedAccounts: string[]; processedTransactions: any[] }} */
   const stats = {
     accounts: 0,
     transactions: 0,
@@ -1449,11 +1846,16 @@ export async function processScrapedAccounts({
     ruleCategories: 0,
     scraperCategories: 0,
     skippedCards: 0,
+    changedOwnerCards: 0,
+    // Read back by ownerStillReturns from the stored report
+    credentialId,
+    returnedAccounts: [],
     processedTransactions: []
   };
 
   if (!accounts || !Array.isArray(accounts)) return stats;
   stats.accounts = accounts.length;
+  stats.returnedAccounts = accounts.map(account => String(account.accountNumber));
 
   // Ensure global category cache is loaded
   await loadCategoryCache(client);
@@ -1468,13 +1870,21 @@ export async function processScrapedAccounts({
       if (onAccountStarted && onAccountStarted(account) === false) break;
 
       const ownedByOther = await checkCardOwnership(client, account.accountNumber, companyId, credentialId);
-      if (ownedByOther) {
+      // A credit card is saved from whichever login returns it. Other vendors'
+      // references are not reliable enough to merge two logins' rows, so they stay
+      // with an owner that still returns the account.
+      if (ownedByOther && !CREDIT_CARD_VENDORS.includes(companyId) &&
+        await ownerStillReturns(client, ownedByOther.credential_id, account.accountNumber)) {
         logger.info({ accountNumber: account.accountNumber, ownedBy: ownedByOther }, '[Card Ownership] Skipping card - already owned by another credential');
         stats.skippedCards++;
         continue;
       }
 
       await claimCardOwnership(client, account.accountNumber, companyId, credentialId, account.balance);
+      if (ownedByOther) {
+        logger.info({ accountNumber: account.accountNumber, previousOwner: ownedByOther }, '[Card Ownership] Card changed owner');
+        stats.changedOwnerCards++;
+      }
 
       if (!account.txns || !Array.isArray(account.txns)) {
         logger.warn({
@@ -1484,31 +1894,30 @@ export async function processScrapedAccounts({
         continue;
       }
 
-      for (const txn of account.txns) {
-        if (onTransactionProcessed && onTransactionProcessed(null, null, txn) === false) break;
-        stats.transactions++;
-        if (isBank) stats.bankTransactions++;
+      const syncContext = buildSyncContext(account.txns, companyId, account.accountNumber,
+        value => calendarDay(companyId, value));
 
-        const defaultCurrency = txn.originalCurrency || txn.chargedCurrency || 'ILS';
-        const insertResult = await insertTransaction(
-          client,
-          txn,
-          companyId,
-          account.accountNumber,
-          defaultCurrency,
-          categorizationRules,
-          updateCategoryOnRescrape,
-          categoryMappings,
-          isBank,
-          billingCycleStartDay,
-          historyCache
-        );
+      const save = (txn, context) => insertTransaction(
+        client,
+        txn,
+        companyId,
+        account.accountNumber,
+        txn.originalCurrency || txn.chargedCurrency || 'ILS',
+        categorizationRules,
+        updateCategoryOnRescrape,
+        categoryMappings,
+        isBank,
+        billingCycleStartDay,
+        historyCache,
+        context
+      );
 
+      const record = (txn, insertResult) => {
         const effectiveSource = insertResult.categorySource || 'scraper';
 
         const reportItem = {
           description: txn.description,
-          amount: txn.chargedAmount || txn.originalAmount,
+          amount: effectiveAmount(txn, companyId),
           currency: txn.chargedCurrency || txn.originalCurrency || 'ILS',
           date: txn.date,
           category: insertResult.newCategory || insertResult.category || (insertResult.duplicated ? (txn.category || 'Uncategorized') : 'Uncategorized'),
@@ -1541,8 +1950,63 @@ export async function processScrapedAccounts({
         if (onTransactionProcessed) {
           onTransactionProcessed(reportItem, insertResult);
         }
+      };
+
+      // Completed purchases that pending rows could become, saved after the rest.
+      const waiting = [];
+
+      for (const txn of account.txns) {
+        if (onTransactionProcessed && onTransactionProcessed(null, null, txn) === false) break;
+        stats.transactions++;
+        if (isBank) stats.bankTransactions++;
+
+        const insertResult = await save(txn, { ...syncContext, collect: true });
+        if (insertResult.waiting) waiting.push({ txn, ...insertResult.waiting });
+        else record(txn, insertResult);
+      }
+
+      if (waiting.length > 0) {
+        const bank = !updatesPurchases(companyId);
+        if (bank) {
+          // Read again after the whole batch, so that its order does not matter.
+          for (const item of waiting) item.candidates = await findBankPendingRows(client, item.purchase);
+        } else {
+          // A row may have been completed by its own reference since it was listed.
+          const stillThere = await client.query(
+            `SELECT identifier FROM transactions WHERE vendor = $1 AND status = 'pending' AND identifier = ANY($2)`,
+            [companyId, waiting.flatMap(item => item.candidates.map(row => row.identifier))]
+          );
+          const free = new Set(stillThere.rows.map(row => row.identifier));
+          for (const item of waiting) item.candidates = item.candidates.filter(row => free.has(row.identifier));
+        }
+
+        const paired = bank ? pairBankPending(waiting, syncContext) : pairPending(waiting);
+        // One row may hold the identifier or business key another is moving to,
+        // so apply what is free and repeat while that frees more.
+        let pairs = paired.filter(({ row }) => row);
+        for (let progressed = true; progressed;) {
+          progressed = false;
+          const stuck = [];
+          for (const pair of pairs) {
+            const result = await save(pair.item.txn, { ...syncContext, pendingRow: pair.row, onlyPromote: true });
+            if (result.blocked) {
+              stuck.push(pair);
+            } else {
+              record(pair.item.txn, result);
+              progressed = true;
+            }
+          }
+          pairs = stuck;
+        }
+        // The rest take the normal path.
+        for (const { item, row } of [...pairs, ...paired.filter(({ row }) => !row)]) {
+          record(item.txn, await save(item.txn, { ...syncContext, pendingRow: row }));
+        }
       }
     }
+
+    // After any card company: either of the two can be synced first.
+    if (CREDIT_CARD_VENDORS.includes(companyId)) await settleStoredCardBills(client);
 
     await client.query('COMMIT');
   } catch (err) {

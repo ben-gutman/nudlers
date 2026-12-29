@@ -147,7 +147,11 @@ describe('Credentials API (/api/credentials)', () => {
             } as any, mockRes as any);
             expect(mockRes.status).toHaveBeenCalledWith(200);
             expect(encrypt).toHaveBeenCalledWith('012345678');
-            expect(mockClient.query.mock.calls[0][1]).toContain('encrypted:012345678');
+            const write = method === 'POST' ? /INSERT INTO vendor_credentials/ : /UPDATE vendor_credentials/;
+            expect(mockClient.query).toHaveBeenCalledWith(
+                expect.stringMatching(write),
+                expect.arrayContaining(['encrypted:012345678'])
+            );
         });
     });
 

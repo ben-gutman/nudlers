@@ -13,7 +13,7 @@
 <p align="center">
   <em>Automatically aggregate, categorize, and analyze your finances from all Israeli banks and credit cards in one beautiful dashboard.</em>
   <br>
-  Self-hosted · Open source · Hebrew &amp; English (RTL) · Local-only by design
+  Self-hosted · Source available · Hebrew &amp; English (RTL) · Local-only by design
 </p>
 
 <p align="center">
@@ -37,7 +37,7 @@ Managing finances across multiple Israeli banks and credit cards is a nightmare.
 | Forgotten subscriptions and silent price hikes | Insights inbox flags them automatically |
 | No cross-bank insights | AI-powered analysis |
 | Time wasted on categorization | Smart auto-categorization |
-| Missed budget alerts | WhatsApp notifications |
+| Budget overruns noticed too late | Forecast in the budget view and budget status in the daily WhatsApp summary |
 
 ---
 
@@ -79,7 +79,7 @@ A dedicated "Insights" view (תובנות) surfaces things that would otherwise 
 Get your daily financial summary delivered right to WhatsApp — no Twilio, no third-party services.
 
 - **Daily Summaries** — Wake up to yesterday's spending overview, with insight alerts at the top when something fired
-- **Restart Notification** — Optional one-shot ping when the app comes back up and the vault is locked, so you know to go unlock it (great for catching unexpected NAS reboots or deploys)
+- **Restart Notification** — Optional one-shot ping when the app comes back up and the vault is locked, so you know to go unlock it (great for catching unexpected NAS reboots or deploys). When `WEBAUTHN_ORIGIN` is an `https` address, the Telegram message gets **Unlock** and **Open Nudlers** buttons (WhatsApp gets the unlock link as a line of text); otherwise it is plain text. If the passkey does not work inside Telegram's browser, use the passphrase or open the page in your phone's browser
 - **Resilient Send Path** — Connection is verified before each send and reconnected automatically if the WhatsApp Web session drifted into a stale state
 - **Group Support** — Share summaries with family or partners
 - **QR Code Setup** — Connect in seconds, session persists across restarts
@@ -96,21 +96,21 @@ Ask questions about your finances in plain language. Bring your own AI provider 
 
 ### 🔌 MCP Integration for AI Assistants
 
-Connect Nudlers directly to **Claude Desktop**, **Cursor**, or **Claude Code** using the Model Context Protocol.
+Connect Nudlers directly to **Claude**, **Cursor**, or **Gemini** using the Model Context Protocol.
 
-**Quick Setup (localhost):**
+**Quick Setup (localhost, Docker install):**
 ```json
 {
   "mcpServers": {
     "nudlers": {
       "command": "npx",
-      "args": ["-y", "supergateway@latest", "--sse", "http://localhost:6969/api/mcp"]
+      "args": ["-y", "supergateway@latest", "--streamableHttp", "http://localhost:3000/api/mcp"]
     }
   }
 }
 ```
 
-**For remote/hosted instances**, replace `localhost:6969` with your server URL (see [MCP Setup](#mcp-for-claude-desktop--cursor--claude-code) for details).
+Running the development server (`npm run dev`)? Use port `6969` instead of `3000`. **For remote/hosted instances**, replace `localhost:3000` with your server URL (see [MCP Setup](#mcp-for-claude--cursor--gemini) for details).
 
 Now your AI assistant can query your finances, search transactions, and add manual expenses.
 
@@ -119,9 +119,11 @@ Now your AI assistant can query your finances, search transactions, and add manu
 Set budgets by category and track them in real-time.
 
 - **Visual Progress Bars** — See budget consumption at a glance
-- **Burndown Charts** — Daily spending vs. ideal pace visualization
-- **Historical Comparison** — Compare this month to previous months
-- **Overspend Alerts** — Get notified before you exceed limits
+- **Left per Day** — What remains of each budget, divided over the days left in the month or billing cycle
+- **Period-End Forecast** — Spent so far plus the typical (median) spend in the rest of the last 3 periods; needs those 3 periods of history and starts on day 7
+- **Over-Budget Marks** — Categories and totals that are over budget, or expected to pass it, are marked in the budget view
+
+Budgets cover card transactions and manual expenses, not manual income or bank-account debits.
  
 ### 📈 Smart Balance Projection
 
@@ -220,7 +222,7 @@ Nudlers uses a **Memory-Locked Vault** for all credential encryption. Your maste
 |----------|:--------:|-------------|
 | `PASSKEY_ENCRYPTION_SECRET` | Production | **Required if using passkeys in production.** A stable secret used to encrypt the vault passphrase stored in the database. Generate with `openssl rand -base64 32`. **Must never change** — rotating it invalidates all registered passkeys. |
 | `WEBAUTHN_RP_ID` | Production | WebAuthn Relying Party ID. Defaults to `localhost`. **Must be set to your domain** (e.g. `nudlers.example.com`) when running behind a reverse proxy or over HTTPS. |
-| `WEBAUTHN_ORIGIN` | Production | WebAuthn expected origin. Defaults to `http://localhost:6969`. **Must be set to your full app URL** (e.g. `https://nudlers.example.com`) when running behind a reverse proxy or over HTTPS. Without this, passkey registration/login will fail with an origin mismatch error. |
+| `WEBAUTHN_ORIGIN` | Production | WebAuthn expected origin. Defaults to the address of the incoming request (e.g. `http://localhost:3000` with Docker, `http://localhost:6969` with `npm run dev`). **Must be set to your full app URL** (e.g. `https://nudlers.example.com`) when running behind a reverse proxy or over HTTPS. Without this, passkey registration/login will fail with an origin mismatch error. An `https` value also adds Unlock / Open buttons to the Telegram vault-locked message (WhatsApp gets the unlock link as a line); without it the message is plain text. |
 
 ### 🍓 Runs Anywhere
 
@@ -256,7 +258,7 @@ From powerful servers to a Raspberry Pi — Nudlers adapts to your hardware.
 
 ### Prerequisites
 
-- **Docker** (recommended) OR Node.js 22+ with PostgreSQL 16+
+- **Docker** (recommended) OR Node.js 26+ with PostgreSQL 16+
 - **Google Chrome** (for scraping, included in Docker)
 
 ### Option 1: Docker (Recommended)
@@ -276,7 +278,11 @@ docker-compose up -d
 
 Open **http://localhost:3000** and start adding your accounts!
 
+> **Security:** Nudlers has no login of its own. Anyone who can reach its port can read your transactions and account details and change your data. The Docker port is therefore published on `127.0.0.1` only. To use it from other devices, put it behind something that authenticates (a VPN, or a reverse proxy such as Cloudflare Access), or set `NUDLERS_BIND=0.0.0.0` in `.env` on a network where you trust every device. See [Access control](#access-control).
+
 ### Option 2: NAS / Server (Pre-built Image)
+
+> The compose file publishes the port on `127.0.0.1` only. To open it from other devices on a network you trust, set `NUDLERS_BIND=0.0.0.0` in `.env`. Read the Security note above first.
 
 For Synology, QNAP, or any server with Docker:
 
@@ -302,7 +308,7 @@ Supports both `linux/amd64` and `linux/arm64` architectures.
 # Clone and install
 git clone https://github.com/enudler/nudlers.git
 cd nudlers/app
-npm install
+npm ci
 
 # Configure PostgreSQL and .env file
 # See Environment Variables section below
@@ -325,6 +331,25 @@ npm run dev
 | `NUDLERS_DB_PASSWORD` | ✅ | Database password |
 | `NUDLERS_DB_PORT` | | Database port (default: `5432`) |
 | `RESOURCE_MODE` | | `normal` or `low` (default: `normal`) |
+| `NUDLERS_BIND` | | Address the Docker port is published on (default: `127.0.0.1`) |
+| `NUDLERS_API_TOKEN` | | When set, every `/api` request needs this bearer token or a Cloudflare Access JWT |
+| `NUDLERS_API_URL` | | Where the MCP tools reach the app's own API (default: `http://localhost:$PORT/api`) |
+| `MCP_ALLOW_WRITES` | | `false` hides the MCP tool that adds transactions (default: `true`) |
+| `MCP_ALLOWED_HOSTS` | | Comma-separated host names the MCP endpoint answers to |
+
+### Access control
+
+Nudlers has no user accounts and no login page. By default the whole API, including the MCP endpoint, answers anyone who can reach the port. The vault protects bank passwords, not your transactions, account numbers or settings.
+
+- **This machine only (default):** the Docker port is bound to `127.0.0.1`, and the database port is not published.
+- **Behind Cloudflare Access:** set `CF_ACCESS_AUD` and `CF_ACCESS_TEAM_DOMAIN`. The MCP endpoint then accepts only requests that carry a valid Access JWT.
+- **Lock the whole API:** set `NUDLERS_API_TOKEN` (`openssl rand -hex 32`). Every `/api` request must then carry `Authorization: Bearer <token>` or, when Cloudflare Access is configured, a valid Access JWT. `/api/ping` stays open for health checks. The web UI sends no token, so in this mode open it through Cloudflare Access; scripts, gateways and MCP clients that connect directly send the token.
+
+### Upgrading
+
+- **The Docker port is published on `127.0.0.1` only.** To reach Nudlers from other devices on a network you trust, set `NUDLERS_BIND=0.0.0.0`.
+- **`/api/mcp` is closed to direct calls once `CF_ACCESS_AUD` is set.** If you call it on your LAN without going through Cloudflare, set `NUDLERS_API_TOKEN` and send it as a bearer token.
+- **Scraper debug screenshots moved** from `public/debug/screenshots` to `debug/screenshots`, so they are only served through the API. Old files in the previous folder can be deleted.
 
 ### Application Settings
 
@@ -359,9 +384,11 @@ The built-in chat answers questions about your finances using any OpenAI-compati
 
 Or via env vars: `AI_BASE_URL`, `AI_API_KEY`, `AI_MODEL`.
 
-### MCP for Claude Desktop / Cursor / Claude Code
+### MCP for Claude / Cursor / Gemini
 
 Nudlers exposes a Model Context Protocol (MCP) endpoint that AI assistants can use directly to query and manage your finances.
+
+The examples below use port `3000`, the Docker install. With the development server (`npm run dev`), use `6969`.
 
 #### Setup for Claude Desktop
 
@@ -372,7 +399,7 @@ Add to `~/.config/claude/claude_desktop_config.json` (macOS/Linux) or `%APPDATA%
   "mcpServers": {
     "nudlers": {
       "command": "npx",
-      "args": ["-y", "supergateway@latest", "--sse", "http://localhost:6969/api/mcp"]
+      "args": ["-y", "supergateway@latest", "--streamableHttp", "http://localhost:3000/api/mcp"]
     }
   }
 }
@@ -387,7 +414,7 @@ Add to `~/.cursor/mcp.json`:
   "mcpServers": {
     "nudlers": {
       "command": "npx",
-      "args": ["-y", "supergateway@latest", "--sse", "http://localhost:6969/api/mcp"]
+      "args": ["-y", "supergateway@latest", "--streamableHttp", "http://localhost:3000/api/mcp"]
     }
   }
 }
@@ -402,7 +429,7 @@ Add to your project's `.mcp.json` or global `~/.claude/mcp.json`:
   "mcpServers": {
     "nudlers": {
       "command": "npx",
-      "args": ["-y", "supergateway@latest", "--sse", "http://localhost:6969/api/mcp"]
+      "args": ["-y", "supergateway@latest", "--streamableHttp", "http://localhost:3000/api/mcp"]
     }
   }
 }
@@ -417,7 +444,7 @@ For Nudlers running on a remote server, NAS, or Docker container, replace the UR
   "mcpServers": {
     "nudlers": {
       "command": "npx",
-      "args": ["-y", "supergateway@latest", "--sse", "https://your-server.com/api/mcp"]
+      "args": ["-y", "supergateway@latest", "--streamableHttp", "https://your-server.com/api/mcp"]
     }
   }
 }
@@ -426,9 +453,41 @@ For Nudlers running on a remote server, NAS, or Docker container, replace the UR
 **Examples:**
 - Docker on local network: `http://192.168.1.100:3000/api/mcp`
 - Synology NAS: `http://nas.local:3000/api/mcp`
+
+Both need `NUDLERS_BIND=0.0.0.0`.
 - Cloud server with HTTPS: `https://nudlers.yourdomain.com/api/mcp`
 
 > **Note:** For HTTPS, ensure your server has a valid SSL certificate. For local network access, use HTTP with your server's IP address.
+
+#### Clients with native HTTP support
+
+The endpoint speaks stateless Streamable HTTP, so these clients can use the URL directly, without `supergateway`:
+
+```bash
+# Port 3000 is the Docker install; with "npm run dev" use 6969
+# Claude Code
+claude mcp add --transport http nudlers http://localhost:3000/api/mcp
+
+# Gemini CLI
+gemini mcp add -t http nudlers http://localhost:3000/api/mcp
+```
+
+#### Hosted clients (Claude.ai, Gemini web) through Cloudflare Access
+
+Hosted clients call your server from the vendor's cloud, so they need a public HTTPS URL and an OAuth login. The MCP endpoint has no login of its own; Cloudflare Access can provide one:
+
+1. Publish Nudlers on a hostname behind a self-hosted **Cloudflare Access** application, with a policy that allows only you.
+2. In the application's **Advanced settings**, turn on **Managed OAuth**.
+3. Allow the client's OAuth redirect URIs in the Managed OAuth settings. Gemini web uses `https://oauth-redirect.googleusercontent.com/r/*` and `/a/*`.
+4. If you block countries with a WAF rule, exempt `/api/mcp` and `/.well-known/oauth-*` for this hostname: the client's servers call from the vendor's data centers, not from your location.
+5. Set these on the Nudlers container, so it verifies that requests really passed through your Access application:
+
+| Variable | Description |
+|----------|-------------|
+| `CF_ACCESS_AUD` | The Access application's audience (AUD) tag. When set, every MCP request must carry a valid `Cf-Access-Jwt-Assertion`. A client that connects directly, without Cloudflare, needs `NUDLERS_API_TOKEN` as a bearer token. The rest of the API stays open unless `NUDLERS_API_TOKEN` is set. |
+| `CF_ACCESS_TEAM_DOMAIN` | Your Access team domain, e.g. `yourteam.cloudflareaccess.com`. |
+
+6. Add `https://your-hostname/api/mcp` as a custom MCP server in the client. If it asks for an OAuth client ID and secret, register a client at your team domain's `/cdn-cgi/access/oauth/registration` endpoint with the redirect URI the client shows you.
 
 #### Available Tools
 
@@ -461,15 +520,19 @@ Once connected, you can ask your AI assistant:
 
 **Connection refused:**
 ```bash
+# Port 3000 is the Docker install; with "npm run dev" use 6969
 # Verify Nudlers is running
-curl http://localhost:6969/api/ping
+curl http://localhost:3000/api/ping
 # Should return: {"status":"ok"}
 ```
 
 **Test the MCP endpoint:**
 ```bash
-# This should return SSE headers and keep connection open
-curl -N http://localhost:6969/api/mcp
+# Port 3000 is the Docker install; with "npm run dev" use 6969
+# This should return a JSON list of tools
+curl -X POST http://localhost:3000/api/mcp \
+  -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
 ```
 
 **"supergateway" not found:**
@@ -523,6 +586,22 @@ This approach provides:
 - **Speed** — Most transactions categorized instantly from cache
 - **Accuracy** — 95%+ categorization rate
 - **Safety** — Minimal API calls prevent account lockouts
+
+---
+
+## 💳 Paying another card company's bill
+
+A Cal card can pay the bill of another card company. Cal lists one large row for it (`ישראכרט גביה`), while the bill's purchases are synced from the other company. Once they are stored, that row counts 0, or only the collection fee above the bill, so the month does not count them twice. Until then it counts in full. The transaction list shows the charged amount beside the counted one.
+
+The rule ([`app/utils/cardBillPayments.js`](app/utils/cardBillPayments.js)):
+
+- The whole name is one of `ישראכרט גביה` (Isracard or Amex), `אמריקן אקספרס גביה` (Amex), `מקס גביה`, `מקס איט גביה` or `לאומי קארד גביה` (Max), also spelled `גבייה`. Only the Isracard wording has been seen; the others are assumed. The row is in shekels and not in installments.
+- One card, or all cards of that company, were billed that amount on one day, from 25 days before the Cal row to 5 days after it.
+- The fee above the bill is at most ₪100 and at most 10% of the bill. A row below the bill, or further above it, counts in full.
+
+**Overriding it:** edit the price of the row. A price you set is kept by later syncs, including the full amount typed back after the automatic change. The price is not recalculated when the other company's rows are added or deleted later.
+
+Rows that an earlier version saved twice are listed by `node scripts/find-duplicates.js` as `card bill saved twice`. Delete the full-priced one in the app.
 
 ---
 
@@ -670,7 +749,11 @@ npm run build
 npm start
 ```
 
-Database migrations run automatically on startup.
+Database migrations run automatically on startup. Back up your database before upgrading.
+
+Two identical purchases on the same day are both kept for Visa Cal, Max, Isracard, Amex and One Zero, which give each purchase its own reference. For all other banks they are still counted as one. Purchases that were merged before upgrading are generally not recovered.
+
+Do not roll back to a version older than the Isracard date fix ([#148](https://github.com/enudler/nudlers/pull/148)): it would import recent Isracard transactions a second time.
 
 ---
 

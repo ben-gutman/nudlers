@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { logger } from '../utils/client-logger';
 import IconButton from '@mui/material/IconButton';
 import Box from '@mui/material/Box';
@@ -29,6 +29,8 @@ import { useDateSelection, DateRangeMode } from '../context/DateSelectionContext
 import { useLocale } from '../context/LocaleContext';
 import { useTranslation } from 'react-i18next';
 import BudgetRow from './BudgetDashboard/BudgetRow';
+import OutlookLine, { Outlook } from './BudgetDashboard/OutlookLine';
+import { UNCATEGORIZED } from '../utils/cardSpend';
 
 // Helper function removed (handled by context)
 
@@ -56,7 +58,12 @@ interface TotalSpendBudget {
   is_over_budget: boolean;
 }
 
-
+// Left per day and expected end, for the period currently on screen
+interface PeriodOutlook {
+  byCategory: Map<string, Outlook>;
+  totalSpend: Outlook | null;
+  budgetedOnly: Outlook | null;
+}
 
 
 
@@ -108,6 +115,7 @@ const BudgetDashboard: React.FC = () => {
   const [editingBudget, setEditingBudget] = useState<Budget | null>(null);
   const [newBudgetCategory, setNewBudgetCategory] = useState('');
   const [newBudgetLimit, setNewBudgetLimit] = useState('');
+  const [limitAttempted, setLimitAttempted] = useState(false);
   const [savingBudget, setSavingBudget] = useState(false);
 
 
@@ -117,6 +125,11 @@ const BudgetDashboard: React.FC = () => {
   const [isTotalBudgetModalOpen, setIsTotalBudgetModalOpen] = useState(false);
   const [newTotalBudgetLimit, setNewTotalBudgetLimit] = useState('');
   const [savingTotalBudget, setSavingTotalBudget] = useState(false);
+
+  const [outlook, setOutlook] = useState<PeriodOutlook | null>(null);
+  const latestRequest = useRef(0);
+  // Spending without a category; the budget rows below only cover budgeted categories
+  const [uncategorizedSpent, setUncategorizedSpent] = useState(0);
 
   const { showNotification } = useNotification();
 
@@ -135,7 +148,11 @@ const BudgetDashboard: React.FC = () => {
   }, [showNotification, t]);
 
   const fetchSpendingData = useCallback(async (year: string, month: string, mode: DateRangeMode, budgetList: Budget[]) => {
+    const request = ++latestRequest.current;
     setLoading(true);
+    // Never leave another period's forecast on screen
+    setOutlook(null);
+    setUncategorizedSpent(0);
     try {
       const url = new URL('/api/reports/budget-vs-actual', window.location.origin);
 
@@ -149,6 +166,8 @@ const BudgetDashboard: React.FC = () => {
       const response = await fetch(url.toString());
       if (!response.ok) throw new Error('Failed to fetch spending data');
       const data = await response.json();
+      // A newer request (another period or mode) replaces this one
+      if (request !== latestRequest.current) return;
 
       const budgetsWithData: BudgetWithSpending[] = budgetList.map(budget => {
         const spendingData = data.categories.find((c: { category: string; actual_spent?: number }) => c.category === budget.category);
@@ -167,6 +186,12 @@ const BudgetDashboard: React.FC = () => {
 
       budgetsWithData.sort((a, b) => b.percent_used - a.percent_used);
       setBudgetsWithSpending(budgetsWithData);
+      setUncategorizedSpent(data.categories.find((c: { category: string; actual_spent?: number }) => c.category === UNCATEGORIZED)?.actual_spent || 0);
+      setOutlook({
+        byCategory: new Map(data.categories.map((c: Outlook & { category: string }) => [c.category, c])),
+        totalSpend: data.total_spend_budget ?? null,
+        budgetedOnly: data.totals?.budgeted_only ?? null
+      });
 
       if (data.total_spend_budget) {
         setTotalSpendBudget(data.total_spend_budget);
@@ -174,7 +199,7 @@ const BudgetDashboard: React.FC = () => {
     } catch (error) {
       logger.error('Error fetching spending data', error as Error);
     } finally {
-      setLoading(false);
+      if (request === latestRequest.current) setLoading(false);
     }
   }, [startDate, endDate]);
 
@@ -216,6 +241,7 @@ const BudgetDashboard: React.FC = () => {
   };
 
   const handleSaveBudget = async () => {
+    setLimitAttempted(true);
     if (!newBudgetLimit || parseFloat(newBudgetLimit) <= 0) {
       showNotification(t('budget.errorInvalidLimit'), 'error');
       return;
@@ -284,6 +310,7 @@ const BudgetDashboard: React.FC = () => {
     setEditingBudget(budget);
     setNewBudgetLimit(budget.budget_limit.toString());
     setIsAddModalOpen(true);
+    setLimitAttempted(false);
   };
 
   const handleOpenAddModal = () => {
@@ -291,14 +318,17 @@ const BudgetDashboard: React.FC = () => {
     setNewBudgetCategory('');
     setNewBudgetLimit('');
     setIsAddModalOpen(true);
+    setLimitAttempted(false);
   };
 
   const handleOpenTotalBudgetModal = () => {
     setNewTotalBudgetLimit(totalSpendBudget?.budget_limit?.toString() || '');
     setIsTotalBudgetModalOpen(true);
+    setLimitAttempted(false);
   };
 
   const handleSaveTotalBudget = async () => {
+    setLimitAttempted(true);
     if (!newTotalBudgetLimit || parseFloat(newTotalBudgetLimit) <= 0) {
       showNotification(t('budget.errorInvalidLimit'), 'error');
       return;
@@ -376,7 +406,7 @@ const BudgetDashboard: React.FC = () => {
           right: '-5%',
           width: '600px',
           height: '600px',
-          background: 'radial-gradient(circle, rgba(59, 130, 246, 0.08) 0%, transparent 70%)',
+          background: 'var(--n-grad-62)',
           borderRadius: '50%',
           filter: 'blur(60px)',
           zIndex: 0
@@ -387,7 +417,7 @@ const BudgetDashboard: React.FC = () => {
           left: '-5%',
           width: '500px',
           height: '500px',
-          background: 'radial-gradient(circle, rgba(59, 130, 246, 0.06) 0%, transparent 70%)',
+          background: 'var(--n-grad-63)',
           borderRadius: '50%',
           filter: 'blur(60px)',
           zIndex: 0
@@ -403,7 +433,7 @@ const BudgetDashboard: React.FC = () => {
         <PageHeader
           title={t('budget.title')}
           description={t('budget.description')}
-          icon={<SavingsIcon sx={{ fontSize: '32px', color: '#ffffff' }} />}
+          icon={<SavingsIcon sx={{ fontSize: '32px', color: 'var(--n-ink-47)' }} />}
           stats={
             <Box>
               <Typography variant="caption" sx={{ color: 'text.secondary', fontWeight: 700, letterSpacing: '0.05em', textTransform: 'uppercase' }}>
@@ -435,11 +465,11 @@ const BudgetDashboard: React.FC = () => {
                 background: `linear-gradient(135deg, ${theme.palette.primary.main} 0%, ${theme.palette.primary.dark} 100%)`,
                 padding: '10px',
                 borderRadius: '12px',
-                color: '#ffffff',
+                color: 'var(--n-ink-47)',
                 transition: 'all 0.3s cubic-bezier(0.4, 0, 0.2, 1)',
                 '&:hover': {
                   transform: 'translateY(-2px)',
-                  boxShadow: '0 8px 24px rgba(59, 130, 246, 0.4)'
+                  boxShadow: 'var(--n-shadow-64)'
                 }
               }}
             >
@@ -463,7 +493,7 @@ const BudgetDashboard: React.FC = () => {
                 margin: '0 24px 24px',
                 border: totalSpendBudget?.is_over_budget ? '2px solid var(--n-error)' : '1px solid var(--n-border)',
                 background: totalSpendBudget?.is_over_budget
-                  ? (theme.palette.mode === 'dark' ? 'linear-gradient(90deg, rgba(239, 68, 68, 0.1) 0%, var(--n-bg-surface) 100%)' : 'linear-gradient(90deg, rgba(239, 68, 68, 0.05) 0%, #fff 100%)')
+                  ? ('var(--n-grad-65)')
                   : 'var(--n-glass-bg)',
                 display: 'flex',
                 flexDirection: { xs: 'column', lg: 'row' },
@@ -480,14 +510,14 @@ const BudgetDashboard: React.FC = () => {
                   height: 56,
                   borderRadius: '16px',
                   background: totalSpendBudget?.is_over_budget
-                    ? 'linear-gradient(135deg, var(--n-error) 0%, #b91c1c 100%)'
+                    ? 'var(--n-grad-66)'
                     : 'linear-gradient(135deg, var(--n-primary) 0%, var(--n-primary-hover) 100%)',
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'center',
-                  boxShadow: '0 4px 12px rgba(99, 102, 241, 0.3)'
+                  boxShadow: 'var(--n-shadow-67)'
                 }}>
-                  <SavingsIcon sx={{ color: '#fff', fontSize: '32px' }} />
+                  <SavingsIcon sx={{ color: 'var(--n-ink-30)', fontSize: '32px' }} />
                 </Box>
                 <Box>
                   <Typography variant="h6" sx={{ fontWeight: 800, color: 'var(--n-text-primary)', lineHeight: 1.2 }}>
@@ -529,7 +559,7 @@ const BudgetDashboard: React.FC = () => {
 
                     <LinearProgress
                       variant="determinate"
-                      value={Math.min(totalSpendBudget.percent_used || 0, 100)}
+                      value={Math.max(0, Math.min(totalSpendBudget.percent_used || 0, 100))}
                       sx={{
                         height: 10,
                         borderRadius: 5,
@@ -537,12 +567,21 @@ const BudgetDashboard: React.FC = () => {
                         '& .MuiLinearProgress-bar': {
                           borderRadius: 5,
                           background: totalSpendBudget.is_over_budget
-                            ? 'linear-gradient(90deg, var(--n-error) 0%, #b91c1c 100%)'
+                            ? 'var(--n-grad-68)'
                             : (totalSpendBudget.percent_used ?? 0) >= 80
-                              ? 'linear-gradient(90deg, var(--n-warning) 0%, #d97706 100%)'
+                              ? 'var(--n-grad-69)'
                               : 'linear-gradient(90deg, var(--n-primary) 0%, var(--n-primary-hover) 100%)',
                         }
                       }}
+                    />
+
+                    <OutlookLine
+                      leftPerDay={outlook?.totalSpend?.left_per_day}
+                      expectedEnd={outlook?.totalSpend?.expected_end}
+                      expectedOver={outlook?.totalSpend?.expected_over}
+                      budget={totalSpendBudget.budget_limit || 0}
+                      isOverBudget={totalSpendBudget.is_over_budget}
+                      formatCurrency={formatCurrency}
                     />
                   </Box>
 
@@ -552,8 +591,8 @@ const BudgetDashboard: React.FC = () => {
                       onClick={handleOpenTotalBudgetModal}
                       sx={{
                         color: 'var(--n-primary)',
-                        bgcolor: 'rgba(99, 102, 241, 0.1)',
-                        '&:hover': { bgcolor: 'rgba(99, 102, 241, 0.2)' }
+                        bgcolor: 'var(--n-fill-70)',
+                        '&:hover': { bgcolor: 'var(--n-fill-71)' }
                       }}
                     >
                       <EditIcon fontSize="small" />
@@ -563,8 +602,8 @@ const BudgetDashboard: React.FC = () => {
                       onClick={handleDeleteTotalBudget}
                       sx={{
                         color: 'var(--n-error)',
-                        bgcolor: 'rgba(239, 68, 68, 0.1)',
-                        '&:hover': { bgcolor: 'rgba(239, 68, 68, 0.2)' }
+                        bgcolor: 'var(--n-fill-11)',
+                        '&:hover': { bgcolor: 'var(--n-fill-72)' }
                       }}
                     >
                       <DeleteIcon fontSize="small" />
@@ -600,7 +639,17 @@ const BudgetDashboard: React.FC = () => {
                   value: totalBudget,
                   icon: <SavingsIcon />,
                   color: 'var(--n-primary)',
-                  subValue: t('budget.spentSummary', { amount: formatCurrency(totalSpent), percent: Math.round(totalPercentUsed) })
+                  subValue: t('budget.spentSummary', { amount: formatCurrency(totalSpent), percent: Math.round(totalPercentUsed) }),
+                  footer: budgets.length > 0 && (
+                    <OutlookLine
+                      leftPerDay={outlook?.budgetedOnly?.left_per_day}
+                      expectedEnd={outlook?.budgetedOnly?.expected_end}
+                      expectedOver={outlook?.budgetedOnly?.expected_over}
+                      budget={totalBudget}
+                      isOverBudget={totalRemaining < 0}
+                      formatCurrency={formatCurrency}
+                    />
+                  )
                 },
                 {
                   label: t('budget.remainingThisMonth'),
@@ -638,7 +687,7 @@ const BudgetDashboard: React.FC = () => {
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'center',
-                    bgcolor: `${item.color}15`,
+                    bgcolor: `color-mix(in srgb, ${item.color} 8.24%, transparent)`,
                     color: item.color
                   }}>
                     {item.icon}
@@ -653,6 +702,7 @@ const BudgetDashboard: React.FC = () => {
                     <Typography variant="caption" sx={{ color: 'var(--n-text-muted)', fontWeight: 600 }}>
                       {item.subValue}
                     </Typography>
+                    {item.footer}
                   </Box>
                 </Box>
               ))}
@@ -702,6 +752,9 @@ const BudgetDashboard: React.FC = () => {
                       onEdit={() => handleEditBudget(budget)}
                       onDelete={() => handleDeleteBudget(budget.id)}
                       formatCurrency={formatCurrency}
+                      leftPerDay={outlook?.byCategory.get(budget.category)?.left_per_day}
+                      expectedEnd={outlook?.byCategory.get(budget.category)?.expected_end}
+                      expectedOver={outlook?.byCategory.get(budget.category)?.expected_over}
                     />
                   ))}
                 </Box>
@@ -710,7 +763,7 @@ const BudgetDashboard: React.FC = () => {
               <div style={{
                 padding: '60px 24px',
                 textAlign: 'center',
-                background: theme.palette.mode === 'dark' ? 'rgba(30, 41, 59, 0.4)' : 'rgba(255, 255, 255, 0.7)',
+                background: 'var(--n-fill-73)',
                 borderRadius: '24px',
                 margin: '0 24px',
                 border: `2px dashed ${theme.palette.divider}`
@@ -721,6 +774,25 @@ const BudgetDashboard: React.FC = () => {
                   {t('budget.noBudgetsHint')}
                 </p>
               </div>
+            )}
+
+            {uncategorizedSpent !== 0 && !budgets.some(b => b.category === UNCATEGORIZED) && (
+              <Box className="n-glass" sx={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                margin: { xs: '0 8px 16px', md: '0 24px 32px' },
+                p: 2,
+                borderRadius: 'var(--n-radius-lg)',
+                border: '1px solid var(--n-border)'
+              }}>
+                <Typography variant="body2" sx={{ fontWeight: 700, color: 'var(--n-text-primary)' }}>
+                  {t('breakdown.uncategorized')}
+                </Typography>
+                <Typography variant="body2" sx={{ fontWeight: 800, color: 'var(--n-text-primary)' }}>
+                  {formatCurrency(uncategorizedSpent)}
+                </Typography>
+              </Box>
             )}
           </>
         )}
@@ -823,6 +895,7 @@ const BudgetDashboard: React.FC = () => {
               label={t('budget.monthlyBudgetLimit')}
               type="number"
               value={newBudgetLimit}
+              error={newBudgetLimit === '' ? limitAttempted : !(parseFloat(newBudgetLimit) > 0)}
               onChange={(e) => setNewBudgetLimit(e.target.value)}
               fullWidth
               slotProps={{
@@ -832,7 +905,7 @@ const BudgetDashboard: React.FC = () => {
               }}
             />
             <div style={{
-              background: theme.palette.mode === 'dark' ? 'rgba(34, 197, 94, 0.2)' : 'rgba(34, 197, 94, 0.1)',
+              background: 'var(--n-fill-74)',
               padding: '12px 16px',
               borderRadius: '12px',
               fontSize: '14px',
@@ -904,6 +977,7 @@ const BudgetDashboard: React.FC = () => {
               label={t('budget.totalMonthlySpendingLimit')}
               type="number"
               value={newTotalBudgetLimit}
+              error={newTotalBudgetLimit === '' ? limitAttempted : !(parseFloat(newTotalBudgetLimit) > 0)}
               onChange={(e) => setNewTotalBudgetLimit(e.target.value)}
               fullWidth
               autoFocus
@@ -915,10 +989,10 @@ const BudgetDashboard: React.FC = () => {
               }}
             />
             <div style={{
-              background: 'linear-gradient(135deg, rgba(139, 92, 246, 0.1) 0%, rgba(168, 85, 247, 0.05) 100%)',
+              background: 'var(--n-grad-75)',
               padding: '16px',
               borderRadius: '12px',
-              border: '1px solid rgba(139, 92, 246, 0.2)'
+              border: '1px solid var(--n-line-76)'
             }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '8px' }}>
                 <SavingsIcon style={{ color: theme.palette.secondary.main, fontSize: '20px' }} />
@@ -928,7 +1002,7 @@ const BudgetDashboard: React.FC = () => {
                 margin: 0,
                 paddingLeft: '20px',
                 color: theme.palette.text.secondary,
-                fontSize: '13px',
+                fontSize: 'max(var(--n-font-min, 0px), 13px)',
                 lineHeight: '1.6'
               }}>
                 <li>{t('budget.howItWorksItem1')}</li>

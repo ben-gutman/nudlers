@@ -21,6 +21,9 @@ import {
     checkScraperConcurrency,
 } from '../utils/scraperUtils';
 import { BANK_VENDORS } from '../../../utils/constants';
+import { classifyScrapeError } from '../utils/scraperErrors';
+import { formatFailureMessage, recordRefusedLogin } from '../utils/loginRefusal';
+import { lookbackDays } from '../../../utils/syncWindow.js';
 import { VaultLockedError } from '../utils/encryption';
 
 // Helper to send SSE messages to the local client
@@ -33,6 +36,18 @@ function sendSSE(res, event, data) {
             // Ignore if client disconnected
         }
     }
+}
+
+async function loadCardOwners(client) {
+    const result = await client.query('SELECT vendor, account_number, credential_id FROM card_ownership');
+    return new Map(result.rows.map(row => [JSON.stringify([row.vendor, row.account_number]), row.credential_id]));
+}
+
+// A card both logins return switches twice in one run, so the per-login counts
+// cannot be added up. A card with no owner before the run did not change owner.
+async function countChangedOwners(client, ownersBefore) {
+    const ownersAfter = await loadCardOwners(client);
+    return [...ownersBefore].filter(([card, owner]) => ownersAfter.has(card) && ownersAfter.get(card) !== owner).length;
 }
 
 export default async function handler(req, res) {
@@ -72,7 +87,8 @@ export default async function handler(req, res) {
 
         // 1. Get all active accounts
         const accountsResult = await client.query(`
-      SELECT id, vendor, username, password, id_number, card6_digits, nickname, bank_account_number
+      SELECT id, vendor, username, password, id_number, card6_digits, nickname, bank_account_number,
+             updated_at::text AS version
       FROM vendor_credentials
       WHERE is_active = true
       ORDER BY last_synced_at ASC NULLS FIRST, id ASC
@@ -87,6 +103,7 @@ export default async function handler(req, res) {
             id: row.id,
             vendor: row.vendor,
             nickname: row.nickname || row.vendor,
+            version: row.version,
             credentials: {
                 username: row.username ? decrypt(row.username) : null,
                 password: row.password ? decrypt(row.password) : null,
@@ -103,7 +120,7 @@ export default async function handler(req, res) {
 
         sendSSE(res, 'queue', queueData);
 
-        const { daysBack = 30 } = req.body;
+        const { daysBack } = req.body;
         const fetchCategoriesSetting = await getFetchCategoriesSetting(client);
         const updateCategoryOnRescrape = await getUpdateCategoryOnRescrapeSetting(client);
         const logHttpRequests = await getLogHttpRequestsSetting(client);
@@ -121,7 +138,12 @@ export default async function handler(req, res) {
             scraperCategories: 0
         };
 
+        const ownersBefore = await loadCardOwners(client);
+
         logger.info({ maxRetries }, '[Sync All Stream] Retry settings loaded');
+
+        let succeededAccounts = 0;
+        let failedAccounts = 0;
 
         // 2. Loop through accounts
         for (let i = 0; i < accounts.length; i++) {
@@ -136,7 +158,7 @@ export default async function handler(req, res) {
             const timeoutSetting = await getScraperTimeout(client, account.vendor);
 
             const startDate = new Date();
-            startDate.setDate(startDate.getDate() - daysBack);
+            startDate.setDate(startDate.getDate() - lookbackDays(account.vendor, daysBack));
 
             const scraperOptions = {
                 ...getScraperOptions(account.vendor, startDate, {
@@ -147,7 +169,7 @@ export default async function handler(req, res) {
                 logRequests: logHttpRequests,
             };
 
-            const auditId = await insertScrapeAudit(client, 'sync-all-stream', account.vendor, startDate);
+            const auditId = await insertScrapeAudit(client, 'sync-all-stream', account.vendor, startDate, undefined, account.id);
 
             // Invalid credentials cannot recover on a retry; report and advance the queue.
             try {
@@ -160,11 +182,11 @@ export default async function handler(req, res) {
                     message,
                     retriedAttempts: 0
                 });
+                failedAccounts++;
                 continue;
             }
 
             // Retry loop for this account
-            let accountResult = null;
             let lastError = null;
 
             for (let attempt = 0; attempt <= maxRetries; attempt++) {
@@ -201,7 +223,10 @@ export default async function handler(req, res) {
                     const result = await runScraper(client, scraperOptions, scraperCredentials, progressHandler, () => false);
 
                     if (!result.success) {
-                        throw new Error(result.errorMessage || 'Scraper failed');
+                        const failure = new Error(result.errorMessage || 'Scraper failed');
+                        failure._libResult = result;
+                        failure.capturedResponse = result.capturedResponse;
+                        throw failure;
                     }
 
                     const isBank = BANK_VENDORS.includes(account.vendor);
@@ -235,13 +260,19 @@ export default async function handler(req, res) {
                     totalStats.ruleCategories += stats.ruleCategories || 0;
                     totalStats.scraperCategories += stats.scraperCategories || 0;
 
-                    accountResult = { success: true, stats };
+                    succeededAccounts++;
                     break; // Success - exit retry loop
 
                 } catch (scrapeError) {
                     lastError = scrapeError.message || 'Unknown error';
+                    const classified = classifyScrapeError({
+                        thrownError: scrapeError,
+                        libResult: scrapeError._libResult,
+                        capturedResponse: scrapeError.capturedResponse,
+                    });
 
-                    if (attempt < maxRetries) {
+                    // An OTP flow is bound to the browser session that started it.
+                    if (attempt < maxRetries && classified.retryable && !scrapeError._libResult?.otpPending) {
                         logger.warn({
                             vendor: account.vendor,
                             attempt,
@@ -249,29 +280,35 @@ export default async function handler(req, res) {
                             error: lastError
                         }, '[Sync All Stream] Account scrape failed, will retry');
                         continue; // Retry
-                    } else {
-                        // Final attempt failed
-                        logger.error({ vendor: account.vendor, error: lastError }, '[Sync All Stream] Account sync failed after all retries');
-                        if (auditId) {
-                            await updateScrapeAudit(client, auditId, 'failed', lastError);
-                        }
-                        sendSSE(res, 'account_error', {
-                            id: account.id,
-                            message: lastError,
-                            retriedAttempts: attempt
-                        });
-                        accountResult = { success: false, error: lastError };
-                        break;
                     }
+
+                    logger.error({
+                        vendor: account.vendor,
+                        error: lastError,
+                        classifiedType: classified.type
+                    }, '[Sync All Stream] Account sync failed');
+                    await updateScrapeAudit(client, auditId, 'failed', formatFailureMessage(classified), null, attempt);
+                    await recordRefusedLogin(client, account.id, classified.type, account.version);
+                    sendSSE(res, 'account_error', {
+                        id: account.id,
+                        message: classified.userMessage,
+                        type: classified.type,
+                        retriedAttempts: attempt
+                    });
+                    failedAccounts++;
+                    break;
                 }
             }
             // Continue to next account
         }
 
         sendSSE(res, 'complete', {
-            message: '✓ All accounts synced successfully',
+            message: `Sync finished: ${succeededAccounts} succeeded, ${failedAccounts} failed`,
             summary: {
                 ...totalStats,
+                changedOwnerCards: await countChangedOwners(client, ownersBefore),
+                succeededAccounts,
+                failedAccounts,
                 durationSeconds: Math.floor((Date.now() - startTime) / 1000)
             }
         });

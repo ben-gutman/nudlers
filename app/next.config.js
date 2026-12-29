@@ -2,10 +2,8 @@
 const nextConfig = {
   // Standalone output for minimal Docker images
   output: 'standalone',
-  // Custom port
-  env: {
-    PORT: '6969',
-  },
+  // With proxy.ts present Next buffers request bodies; keep room for the 50mb database import.
+  experimental: { proxyClientMaxBodySize: '50mb' },
   // Baileys is added as an external because it has optional image-processing
   // deps (jimp, sharp) that are imported via `import('...').catch(() => {})`
   // at runtime. Turbopack's static module resolution flags these as missing

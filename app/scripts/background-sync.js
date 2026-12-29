@@ -6,7 +6,11 @@ import {
     validateCredentials,
     getScraperOptions,
     runScraper,
-    insertTransaction,
+    processScrapedAccounts,
+    loadCategorizationRules,
+    loadCategoryMappings,
+    getBillingCycleStartDay,
+    getUpdateCategoryOnRescrapeSetting,
     insertScrapeAudit,
     updateScrapeAudit,
     updateCredentialLastSynced,
@@ -14,7 +18,10 @@ import {
     getScraperTimeout,
     checkScraperConcurrency
 } from '../pages/api/utils/scraperUtils.js';
-import { APP_SETTINGS_KEYS, FETCH_SETTING_SQL } from '../utils/constants.js';
+import { APP_SETTINGS_KEYS, FETCH_SETTING_SQL, BANK_VENDORS } from '../utils/constants.js';
+import { lookbackDays } from '../utils/syncWindow.js';
+import { classifyScrapeError, USER_MESSAGES } from '../pages/api/utils/scraperErrors.js';
+import { formatFailureMessage, recordRefusedLogin } from '../pages/api/utils/loginRefusal.js';
 
 
 // Standalone DB connection for the script
@@ -55,11 +62,12 @@ async function runBackgroundSync() {
 
         // Get sync days back
         const daysBackRes = await client.query(FETCH_SETTING_SQL, [APP_SETTINGS_KEYS.SYNC_DAYS_BACK]);
-        const daysBack = parseInt(daysBackRes.rows[0]?.value) || 30;
+        const daysBack = daysBackRes.rows[0]?.value;
 
         // Get all active accounts
         const accountsResult = await client.query(`
-      SELECT id, vendor, username, password, id_number, card6_digits, nickname, bank_account_number
+      SELECT id, vendor, username, password, id_number, card6_digits, nickname, bank_account_number,
+             updated_at::text AS version, login_refused_type
       FROM vendor_credentials
       WHERE is_active = true
       ORDER BY last_synced_at ASC NULLS FIRST, id ASC
@@ -71,9 +79,25 @@ async function runBackgroundSync() {
         }
 
         const fetchCategoriesSetting = await getFetchCategoriesSetting(client);
+        const updateCategoryOnRescrape = await getUpdateCategoryOnRescrapeSetting(client);
+        const categorizationRules = await loadCategorizationRules(client);
+        const categoryMappings = await loadCategoryMappings(client);
+        const billingCycleStartDay = await getBillingCycleStartDay(client);
 
         for (const row of accountsResult.rows) {
             const companyId = row.vendor;
+
+            const startDate = new Date();
+            startDate.setDate(startDate.getDate() - lookbackDays(companyId, daysBack));
+
+            // Logging in again with a refused login can get the account blocked.
+            if (row.login_refused_type) {
+                logger.warn({ vendor: companyId, type: row.login_refused_type }, '[Background Sync] Login was refused, skipping account');
+                const skippedId = await insertScrapeAudit(client, 'background-sync', companyId, startDate, undefined, row.id);
+                const reason = USER_MESSAGES[row.login_refused_type] || USER_MESSAGES.UNKNOWN;
+                await updateScrapeAudit(client, skippedId, 'failed', `Skipped, no login attempted: ${reason} [${row.login_refused_type}]. Update the credentials or run a manual sync.`);
+                continue;
+            }
 
             logger.info({ vendor: companyId, nickname: row.nickname }, '[Background Sync] Syncing account');
 
@@ -97,44 +121,50 @@ async function runBackgroundSync() {
 
             const timeoutSetting = await getScraperTimeout(client, companyId);
 
-            const startDate = new Date();
-            startDate.setDate(startDate.getDate() - daysBack);
-
             const scraperOptions = getScraperOptions(companyId, startDate, {
                 showBrowser: false,
                 fetchCategories: fetchCategoriesSetting,
                 timeout: timeoutSetting,
             });
 
-            const auditId = await insertScrapeAudit(client, 'background-sync', companyId, startDate);
+            const auditId = await insertScrapeAudit(client, 'background-sync', companyId, startDate, undefined, row.id);
 
             try {
                 const result = await runScraper(client, scraperOptions, scraperCredentials);
 
                 if (!result.success) {
-                    throw new Error(result.errorMessage || 'Scraping failed');
+                    const failure = new Error(result.errorMessage || 'Scraping failed');
+                    failure._libResult = result;
+                    failure.capturedResponse = result.capturedResponse;
+                    throw failure;
                 }
 
-                let savedCount = 0;
-                for (const account of result.accounts) {
-                    if (!account.txns || !Array.isArray(account.txns)) continue;
+                const stats = await processScrapedAccounts({
+                    client,
+                    accounts: result.accounts,
+                    companyId,
+                    credentialId: row.id,
+                    categorizationRules,
+                    categoryMappings,
+                    billingCycleStartDay,
+                    updateCategoryOnRescrape,
+                    isBank: BANK_VENDORS.includes(companyId),
+                });
+                const { savedTransactions: savedCount, changedOwnerCards } = stats;
 
-                    for (const txn of account.txns) {
-                        const defaultCurrency = txn.originalCurrency || txn.chargedCurrency || 'ILS';
-                        const insertRes = await insertTransaction(client, txn, companyId, account.accountNumber, defaultCurrency);
-                        if (insertRes.success && !insertRes.duplicated) {
-                            savedCount++;
-                        }
-                    }
-                }
-
-                await updateScrapeAudit(client, auditId, 'success', `Background sync completed: saved ${savedCount} txns`);
+                await updateScrapeAudit(client, auditId, 'success', `Background sync completed: saved ${savedCount} txns, ${changedOwnerCards} cards changed owner`, stats);
                 await updateCredentialLastSynced(client, row.id);
-                logger.info({ vendor: companyId, savedCount }, '[Background Sync] Account sync completed');
+                logger.info({ vendor: companyId, savedCount, changedOwnerCards }, '[Background Sync] Account sync completed');
 
             } catch (err) {
-                logger.error({ vendor: companyId, error: err.message }, '[Background Sync] Account sync failed');
-                await updateScrapeAudit(client, auditId, 'failed', err.message);
+                const classified = classifyScrapeError({
+                    thrownError: err,
+                    libResult: err._libResult,
+                    capturedResponse: err.capturedResponse,
+                });
+                logger.error({ vendor: companyId, error: err.message, classifiedType: classified.type }, '[Background Sync] Account sync failed');
+                await updateScrapeAudit(client, auditId, 'failed', formatFailureMessage(classified));
+                await recordRefusedLogin(client, row.id, classified.type, row.version);
             }
         }
 

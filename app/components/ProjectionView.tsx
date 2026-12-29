@@ -3,6 +3,7 @@ import { Box, Typography, CircularProgress, Chip, IconButton, Tooltip as MuiTool
 import { useTheme } from '@mui/material/styles';
 import { LineChart } from '@mui/x-charts/LineChart';
 import PageHeader from './PageHeader';
+import { useLayoutParts } from './layouts/registry';
 import TimelineIcon from '@mui/icons-material/Timeline';
 import CreditCardIcon from '@mui/icons-material/CreditCard';
 import RepeatIcon from '@mui/icons-material/Repeat';
@@ -30,11 +31,20 @@ interface NewRecurringState {
     amount: string;
     category: string;
     account_number: string;
-    day_of_month: number;
+    day_of_month: string;
     frequency: string;
 }
 
+const isDayOfMonth = (raw: string) => /^\d+$/.test(raw.trim()) && Number(raw) >= 1 && Number(raw) <= 31;
+
+const recurringFieldErrors = (recurring: NewRecurringState) => ({
+    name: recurring.name.trim() === '',
+    amount: recurring.amount.trim() === '' || !Number.isFinite(Number(recurring.amount)),
+    day: !isDayOfMonth(recurring.day_of_month),
+});
+
 interface ProjectionViewContentProps {
+    addAttempted?: boolean;
     loading: boolean;
     data: ProjectionData[];
     accounts: Array<{ id?: number; account_number: string; nickname?: string; credential_id?: number; balance?: number }>;
@@ -63,6 +73,7 @@ export const ProjectionViewContent: React.FC<ProjectionViewContentProps> = ({
     isAddDialogOpen,
     setIsAddDialogOpen,
     newRecurring,
+    addAttempted = false,
     setNewRecurring,
     snackbar,
     hideSnackbar,
@@ -72,6 +83,7 @@ export const ProjectionViewContent: React.FC<ProjectionViewContentProps> = ({
     onAddRecurring
 }) => {
     const theme = useTheme();
+    const { ForecastBody } = useLayoutParts();
     const { t } = useTranslation(['views', 'common']);
     const { locale } = useLocale();
     const dateLocale = locale === 'he' ? 'he-IL' : 'en-US';
@@ -80,6 +92,8 @@ export const ProjectionViewContent: React.FC<ProjectionViewContentProps> = ({
     const graphScrollRef = useRef<HTMLDivElement>(null);
     const listScrollRef = useRef<HTMLDivElement>(null);
     const isInteracting = useRef<'graph' | 'list' | null>(null);
+
+    const fieldErrors = recurringFieldErrors(newRecurring);
 
     const formatCurrency = (amount: number) => {
         return new Intl.NumberFormat(dateLocale, { style: 'currency', currency: 'ILS', maximumFractionDigits: 0 }).format(amount);
@@ -164,13 +178,25 @@ export const ProjectionViewContent: React.FC<ProjectionViewContentProps> = ({
     }
 
     return (
-        <Box sx={{ p: { xs: 2, md: 4 }, maxWidth: '1600px', margin: '0 auto', height: { xs: 'auto', md: 'calc(100vh - 60px)' }, minHeight: { xs: '100vh', md: 0 }, display: 'flex', flexDirection: 'column' }}>
+        <Box sx={ForecastBody
+            ? { maxWidth: '1600px', margin: '0 auto', p: { xs: '8px', md: '16px' } }
+            : { p: { xs: 2, md: 4 }, maxWidth: '1600px', margin: '0 auto', height: { xs: 'auto', md: 'calc(100vh - 60px)' }, minHeight: { xs: '100vh', md: 0 }, display: 'flex', flexDirection: 'column' }}>
             <PageHeader
                 title={t('projection.title')}
                 description={t('projection.description')}
                 icon={<TimelineIcon sx={{ fontSize: 32 }} className="gradient-text" />}
                 onRefresh={onRefresh}
             />
+            {ForecastBody ? (
+                <ForecastBody
+                    data={data}
+                    accounts={accounts}
+                    selected={selectedAccount}
+                    onSelect={setSelectedAccount}
+                    onAdd={() => setIsAddDialogOpen(true)}
+                    onExclude={onMarkNotRecurring}
+                />
+            ) : (
             <Box sx={{
                 display: 'flex',
                 flexDirection: { xs: 'column', md: 'row' },
@@ -262,7 +288,7 @@ export const ProjectionViewContent: React.FC<ProjectionViewContentProps> = ({
                                     xAxis={[{
                                         data: chartLabels,
                                         scaleType: 'point',
-                                        tickLabelStyle: { fill: theme.palette.text.secondary, fontSize: 10, fontWeight: 600 }
+                                        tickLabelStyle: { fill: theme.palette.text.secondary, fontSize: 'max(var(--n-font-min, 0px), 10px)', fontWeight: 600 }
                                     }]}
                                     series={chartSeries.map(s => ({
                                         ...s,
@@ -355,7 +381,7 @@ export const ProjectionViewContent: React.FC<ProjectionViewContentProps> = ({
                                     sx={{
                                         p: 2.5,
                                         borderRadius: '24px',
-                                        background: theme.palette.mode === 'dark' ? 'rgba(30,30,30,0.4)' : 'white'
+                                        background: 'var(--n-fill-224)'
                                     }}
                                 >
                                     <Box sx={{ display: 'flex', justifyContent: 'space-between', mb: 2, alignItems: 'center' }}>
@@ -369,7 +395,7 @@ export const ProjectionViewContent: React.FC<ProjectionViewContentProps> = ({
                                         </Box>
                                         <Box sx={{ textAlign: 'right' }}>
                                             <Typography variant="caption" sx={{ color: 'text.secondary', fontWeight: 600 }}>{t('projection.projectedBalance')}</Typography>
-                                            <Typography variant="subtitle1" sx={{ fontWeight: 800 }}>
+                                            <Typography variant="subtitle1" className="n-figure n-amount" sx={{ fontWeight: 800 }}>
                                                 {formatCurrency(selectedAccount === 'total' ? day.totalBalance : day.balances[selectedAccount])}
                                             </Typography>
                                         </Box>
@@ -380,13 +406,13 @@ export const ProjectionViewContent: React.FC<ProjectionViewContentProps> = ({
                                             .filter(br => selectedAccount === 'total' || br.account_number === selectedAccount)
                                             .map((br, i) => (
                                                 <Box key={`br-${i}`} sx={{ display: 'flex', alignItems: 'center', gap: 2 }}>
-                                                    <Box sx={{ p: 0.8, borderRadius: '10px', background: 'rgba(99, 102, 241, 0.1)', display: 'flex' }}>
+                                                    <Box sx={{ p: 0.8, borderRadius: '10px', background: 'var(--n-fill-70)', display: 'flex' }}>
                                                         <RepeatIcon sx={{ fontSize: 18, color: 'primary.main' }} />
                                                     </Box>
                                                     <Box sx={{ flexGrow: 1 }}>
                                                         <Typography variant="body2" sx={{ fontWeight: 700 }}>
                                                             {br.name}
-                                                            {(br as { is_manual?: boolean }).is_manual && <Chip label={t('projection.manualBadge')} size="small" sx={{ height: 16, fontSize: '9px', ml: 1, bgcolor: 'secondary.main', color: 'white' }} />}
+                                                            {(br as { is_manual?: boolean }).is_manual && <Chip label={t('projection.manualBadge')} size="small" sx={{ height: 16, fontSize: 'max(var(--n-font-min, 0px), 9px)', ml: 1, bgcolor: 'secondary.main', color: 'var(--n-ink-1)' }} />}
                                                         </Typography>
                                                         <Typography variant="caption" sx={{ color: 'text.secondary' }}>{t('projection.standardRecurring')}</Typography>
                                                     </Box>
@@ -409,8 +435,8 @@ export const ProjectionViewContent: React.FC<ProjectionViewContentProps> = ({
                                             .filter(cc => selectedAccount === 'total' || cc.account_number === selectedAccount)
                                             .map((cc, i) => (
                                                 <Box key={`cc-${i}`} sx={{ display: 'flex', alignItems: 'center', gap: 2 }}>
-                                                    <Box sx={{ p: 0.8, borderRadius: '10px', background: 'rgba(236, 72, 153, 0.1)', display: 'flex' }}>
-                                                        <CreditCardIcon sx={{ fontSize: 18, color: '#ec4899' }} />
+                                                    <Box sx={{ p: 0.8, borderRadius: '10px', background: 'var(--n-fill-225)', display: 'flex' }}>
+                                                        <CreditCardIcon sx={{ fontSize: 18, color: 'var(--n-ink-186)' }} />
                                                     </Box>
                                                     <Box sx={{ flexGrow: 1 }}>
                                                         <Typography variant="body2" sx={{ fontWeight: 700 }}>{cc.displayName}</Typography>
@@ -428,6 +454,7 @@ export const ProjectionViewContent: React.FC<ProjectionViewContentProps> = ({
                     </Box>
                 </Box>
             </Box>
+            )}
             <SnackbarFeedback
                 snackbar={snackbar}
                 onClose={hideSnackbar}
@@ -455,6 +482,8 @@ export const ProjectionViewContent: React.FC<ProjectionViewContentProps> = ({
                             fullWidth
                             variant="outlined"
                             value={newRecurring.name}
+                            error={addAttempted && fieldErrors.name}
+                            helperText={addAttempted && fieldErrors.name ? t('projection.errorName') : undefined}
                             onChange={(e) => setNewRecurring(prev => ({ ...prev, name: e.target.value }))}
                         />
                         <TextField
@@ -463,6 +492,8 @@ export const ProjectionViewContent: React.FC<ProjectionViewContentProps> = ({
                             fullWidth
                             variant="outlined"
                             value={newRecurring.amount}
+                            error={addAttempted && fieldErrors.amount}
+                            helperText={addAttempted && fieldErrors.amount ? t('projection.errorAmount') : undefined}
                             onChange={(e) => setNewRecurring(prev => ({ ...prev, amount: e.target.value }))}
                         />
                         <FormControl fullWidth>
@@ -495,7 +526,9 @@ export const ProjectionViewContent: React.FC<ProjectionViewContentProps> = ({
                             fullWidth
                             variant="outlined"
                             value={newRecurring.day_of_month}
-                            onChange={(e) => setNewRecurring(prev => ({ ...prev, day_of_month: parseInt(e.target.value) || 1 }))}
+                            onChange={(e) => setNewRecurring(prev => ({ ...prev, day_of_month: e.target.value }))}
+                            error={fieldErrors.day}
+                            helperText={fieldErrors.day ? t('projection.errorDay') : undefined}
                             slotProps={{
                                 htmlInput: { min: 1, max: 31 }
                             }}
@@ -527,12 +560,13 @@ const ProjectionView: React.FC = () => {
     const [selectedAccount, setSelectedAccount] = useState<string | 'total'>('total');
     const [isAddDialogOpen, setIsAddDialogOpen] = useState(false);
     const [categories, setCategories] = useState<string[]>([]);
+    const [addAttempted, setAddAttempted] = useState(false);
     const [newRecurring, setNewRecurring] = useState({
         name: '',
         amount: '',
         category: '',
         account_number: '',
-        day_of_month: new Date().getDate(),
+        day_of_month: String(new Date().getDate()),
         frequency: 'monthly'
     });
 
@@ -604,29 +638,37 @@ const ProjectionView: React.FC = () => {
         }
     };
 
+    const openAddDialog = (open: boolean) => {
+        setAddAttempted(false);
+        setIsAddDialogOpen(open);
+    };
+
     const handleAddRecurring = async () => {
+        setAddAttempted(true);
+        if (Object.values(recurringFieldErrors(newRecurring)).some(Boolean)) return;
         try {
             const res = await fetch('/api/finance/recurring', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     ...newRecurring,
-                    amount: parseFloat(newRecurring.amount)
+                    amount: Number(newRecurring.amount),
+                    day_of_month: Number(newRecurring.day_of_month)
                 }),
             });
-            if (res.ok) {
-                showSnackbar(t('projection.snackbarRecurringAdded'), 'success');
-                setIsAddDialogOpen(false);
-                setNewRecurring({
-                    name: '',
-                    amount: '',
-                    category: '',
-                    account_number: '',
-                    day_of_month: new Date().getDate(),
-                    frequency: 'monthly'
-                });
-                fetchProjection();
-            }
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+
+            showSnackbar(t('projection.snackbarRecurringAdded'), 'success');
+            setIsAddDialogOpen(false);
+            setNewRecurring({
+                name: '',
+                amount: '',
+                category: '',
+                account_number: '',
+                day_of_month: String(new Date().getDate()),
+                frequency: 'monthly'
+            });
+            fetchProjection();
         } catch (err) {
             console.error('Failed to add recurring', err);
             showSnackbar(t('projection.snackbarFailedAddRecurring'), 'error');
@@ -649,7 +691,8 @@ const ProjectionView: React.FC = () => {
             setSelectedAccount={setSelectedAccount}
             categories={categories}
             isAddDialogOpen={isAddDialogOpen}
-            setIsAddDialogOpen={setIsAddDialogOpen}
+            setIsAddDialogOpen={openAddDialog}
+            addAttempted={addAttempted}
             newRecurring={newRecurring}
             setNewRecurring={setNewRecurring}
             snackbar={snackbar}
